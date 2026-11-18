@@ -5,6 +5,7 @@
 #ifndef SHERPA_ONNX_CSRC_OFFLINE_QWEN3_ASR_MODEL_H_
 #define SHERPA_ONNX_CSRC_OFFLINE_QWEN3_ASR_MODEL_H_
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -82,6 +83,56 @@ class OfflineQwen3ASRModel {
       std::vector<std::pair<Ort::Value, Ort::Value>> *cache_kv,
       const std::vector<std::pair<Ort::Value, Ort::Value>> &kv_delta,
       const Ort::Value &cache_position);
+
+  /** Per-utterance state of the GPU decode path (DirectML only).
+   *
+   * The KV cache lives on the GPU for the whole utterance. There are two
+   * copies used in turn: each step reads kv[cur] and writes the updated
+   * cache into kv[1 - cur], because one ORT run cannot read and write the
+   * same buffer.
+   */
+  struct GpuDecodeState {
+    // kv[i][2 * layer] is the key cache, kv[i][2 * layer + 1] the value cache;
+    // each of shape [1, max_total_len, kv_h, hd], on the GPU.
+    std::array<std::vector<Ort::Value>, 2> kv;
+    // Output of one decode step, [1, 1, kv_h, hd] each, on the GPU.
+    std::vector<Ort::Value> delta;
+    int32_t cur = 0;
+  };
+
+  /** True if decoding runs on the GPU path: provider is directml and the
+   * model directory has decoder.decode-L<max_total_len>.onnx and
+   * kv_write.onnx next to decoder.onnx (see make_static_decoder.py).
+   */
+  bool HasGpuDecode() const;
+
+  /** Call after the prefill ForwardLLM, instead of ApplyKvDeltaInplace.
+   *
+   * Uploads the (empty) cache to the GPU and writes the prefill KV deltas
+   * at positions [0, num_tokens).
+   *
+   * @param cache_kv  The empty KV cache passed to the prefill ForwardLLM.
+   * @param kv_delta  KV deltas returned by the prefill ForwardLLM.
+   * @param num_tokens  Prompt length of the prefill.
+   */
+  std::unique_ptr<GpuDecodeState> BeginGpuDecode(
+      const std::vector<std::pair<Ort::Value, Ort::Value>> &cache_kv,
+      const std::vector<std::pair<Ort::Value, Ort::Value>> &kv_delta,
+      int32_t num_tokens);
+
+  /** One decode step on the GPU path.
+   *
+   * Runs the static decode model with the GPU cache, then writes the new
+   * KV entries at position `pos` with kv_write.onnx. Only the logits are
+   * copied back to the CPU.
+   *
+   * @param state  Returned by BeginGpuDecode().
+   * @param token_id  The last generated token.
+   * @param pos  Its position in the sequence (= number of cached tokens).
+   * @return Logits of shape (1, 1, vocab_size), on the CPU.
+   */
+  Ort::Value ForwardStepGpu(GpuDecodeState *state, int64_t token_id,
+                            int64_t pos);
 
   /** Return the maximum total sequence length (from metadata or config)
    */

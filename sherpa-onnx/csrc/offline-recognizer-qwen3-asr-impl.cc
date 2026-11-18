@@ -6,8 +6,10 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>  // NOLINT
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -953,13 +955,29 @@ OfflineRecognitionResult OfflineRecognizerQwen3ASRImpl::GenerateText(
       BuildCachePosition(model_->Allocator(), context_len);
   Ort::Value audio_features_view = View(&trimmed_audio_features);
 
+  // SHERPA_ONNX_QWEN3_TIMING=1 logs prefill time and time per decode step.
+  const char *timing_env = std::getenv("SHERPA_ONNX_QWEN3_TIMING");
+  const bool log_timing = timing_env && std::string(timing_env) == "1";
+  const auto t_prefill = std::chrono::steady_clock::now();
+
   auto tmp = model_->ForwardLLM(
       std::move(input_ids_tensor), std::move(audio_features_view),
       std::move(attention_mask), cache_position, cache_kv);
   Ort::Value logits = std::move(tmp.first);
   auto kv_outputs = std::move(tmp.second);
 
-  model_->ApplyKvDeltaInplace(&cache_kv, kv_outputs, cache_position);
+  // DirectML with the static decode model: the KV cache moves to the GPU
+  // after the prefill and stays there; the prefill itself is unchanged.
+  std::unique_ptr<OfflineQwen3ASRModel::GpuDecodeState> gpu_state;
+  if (model_->HasGpuDecode()) {
+    gpu_state = model_->BeginGpuDecode(cache_kv, kv_outputs, context_len);
+    kv_outputs.clear();
+    cache_kv.clear();  // the CPU copy is no longer used
+  } else {
+    model_->ApplyKvDeltaInplace(&cache_kv, kv_outputs, cache_position);
+  }
+  const auto t_decode = std::chrono::steady_clock::now();
+  int32_t num_steps = 0;
 
   std::vector<int64_t> generated_ids;
   generated_ids.reserve(static_cast<size_t>(max_new_tokens));
@@ -1039,33 +1057,39 @@ OfflineRecognitionResult OfflineRecognizerQwen3ASRImpl::GenerateText(
     }
 
     const int64_t last_token_id = next_id;
-    std::vector<int64_t> one_id{last_token_id};
-    std::array<int64_t, 2> one_shape{1, 1};
-    Ort::Value one_tensor =
-        Ort::Value::CreateTensor(memory_info, one_id.data(), one_id.size(),
-                                 one_shape.data(), one_shape.size());
 
-    std::array<int64_t, 2> mask_shape{1, 1};
-    std::vector<int64_t> mask_vec(1, 1);
-    Ort::Value next_attention_mask = Ort::Value::CreateTensor<int64_t>(
-        memory_info, mask_vec.data(), mask_vec.size(), mask_shape.data(),
-        mask_shape.size());
+    if (gpu_state) {
+      logits = model_->ForwardStepGpu(gpu_state.get(), last_token_id, cur_len);
+    } else {
+      std::vector<int64_t> one_id{last_token_id};
+      std::array<int64_t, 2> one_shape{1, 1};
+      Ort::Value one_tensor =
+          Ort::Value::CreateTensor(memory_info, one_id.data(), one_id.size(),
+                                   one_shape.data(), one_shape.size());
 
-    std::array<int64_t, 1> cache_pos_shape{1};
-    std::vector<int64_t> cache_pos_vec{static_cast<int64_t>(cur_len)};
-    Ort::Value next_cache_position = Ort::Value::CreateTensor<int64_t>(
-        memory_info, cache_pos_vec.data(), cache_pos_vec.size(),
-        cache_pos_shape.data(), cache_pos_shape.size());
+      std::array<int64_t, 2> mask_shape{1, 1};
+      std::vector<int64_t> mask_vec(1, 1);
+      Ort::Value next_attention_mask = Ort::Value::CreateTensor<int64_t>(
+          memory_info, mask_vec.data(), mask_vec.size(), mask_shape.data(),
+          mask_shape.size());
 
-    Ort::Value audio_features_view2 = View(&trimmed_audio_features);
+      std::array<int64_t, 1> cache_pos_shape{1};
+      std::vector<int64_t> cache_pos_vec{static_cast<int64_t>(cur_len)};
+      Ort::Value next_cache_position = Ort::Value::CreateTensor<int64_t>(
+          memory_info, cache_pos_vec.data(), cache_pos_vec.size(),
+          cache_pos_shape.data(), cache_pos_shape.size());
 
-    auto tmp2 = model_->ForwardLLM(
-        std::move(one_tensor), std::move(audio_features_view2),
-        std::move(next_attention_mask), next_cache_position, cache_kv);
-    logits = std::move(tmp2.first);
-    auto kv_outputs2 = std::move(tmp2.second);
+      Ort::Value audio_features_view2 = View(&trimmed_audio_features);
 
-    model_->ApplyKvDeltaInplace(&cache_kv, kv_outputs2, next_cache_position);
+      auto tmp2 = model_->ForwardLLM(
+          std::move(one_tensor), std::move(audio_features_view2),
+          std::move(next_attention_mask), next_cache_position, cache_kv);
+      logits = std::move(tmp2.first);
+      auto kv_outputs2 = std::move(tmp2.second);
+
+      model_->ApplyKvDeltaInplace(&cache_kv, kv_outputs2, next_cache_position);
+    }
+    ++num_steps;
 
     auto log_shape2 = logits.GetTensorTypeAndShapeInfo().GetShape();
     if (log_shape2.size() < 3) {
@@ -1100,6 +1124,19 @@ OfflineRecognitionResult OfflineRecognizerQwen3ASRImpl::GenerateText(
       TrimDegenerateTail(&generated_ids);
       break;
     }
+  }
+
+  if (log_timing) {
+    using Ms = std::chrono::duration<double, std::milli>;
+    const auto t_end = std::chrono::steady_clock::now();
+    const double prefill_ms = Ms(t_decode - t_prefill).count();
+    const double decode_ms = Ms(t_end - t_decode).count();
+    SHERPA_ONNX_LOGE(
+        "qwen3-asr timing: prompt %d tokens, prefill %.1f ms, %d decode "
+        "steps, %.1f ms/step (%s)",
+        context_len, prefill_ms, num_steps,
+        num_steps > 0 ? decode_ms / num_steps : 0.0,
+        gpu_state ? "gpu kv cache" : "cpu kv cache");
   }
 
   std::vector<int64_t> cleaned_ids = generated_ids;
