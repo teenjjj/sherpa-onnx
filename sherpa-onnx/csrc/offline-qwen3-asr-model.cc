@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>  // NOLINT
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
@@ -120,6 +121,13 @@ inline ONNXTensorElementDataType GetSessionInputElemType(Ort::Session *sess,
 // - decoder.decode-L<len>.onnx: decoder.onnx patched to fixed shapes
 //   (also takes audio_features, attention_mask and kv_valid_len).
 constexpr const char *kGpuDecodeBatchModelPrefix = "decoder.batch-B1-L";
+// Fixed-length prefill exported from PyTorch (export_prefill.py): takes the
+// prompt padded to max_total_len tokens, outputs the logits of the last
+// prompt token and the K/V of every position, which is a whole KV cache.
+constexpr const char *kGpuPrefillModelPrefix = "decoder.prefill-L";
+// Any token that is not the audio placeholder will do: tokens after the
+// prompt cannot change it (causal attention).
+constexpr int64_t kPrefillPadTokenId = 151643;
 constexpr const char *kGpuDecodeModelPrefix = "decoder.decode-L";
 constexpr const char *kKvWriteModel = "kv_write.onnx";
 // Extra input of the decode model: clip(cache_position, 1, max_total_len),
@@ -127,6 +135,15 @@ constexpr const char *kKvWriteModel = "kv_write.onnx";
 // DirectML wants Slice/Expand parameters in CPU memory.
 constexpr const char *kKvValidLenInput = "kv_valid_len";
 constexpr const char *kWriteIdxInput = "write_idx";
+
+using Clock = std::chrono::steady_clock;
+
+inline double MsSince(Clock::time_point *t) {
+  auto now = Clock::now();
+  double ms = std::chrono::duration<double, std::milli>(now - *t).count();
+  *t = now;
+  return ms;
+}
 
 inline std::string ToLower(std::string s) {
   std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
@@ -181,6 +198,13 @@ class OfflineQwen3ASRModel::Impl {
 
     InitEncoder(nullptr, 0);
 
+    if (GpuPrefillFilesExist()) {
+      // decoder.onnx is then not used on the GPU; keep its weights in CPU
+      // memory instead of the GPU (it is still the fallback).
+      OfflineModelConfig cpu = config;
+      cpu.provider = "cpu";
+      sess_opts_decoder_ = GetSessionOptions(cpu);
+    }
     decoder_sess_ = std::make_unique<Ort::Session>(
         env_, SHERPA_ONNX_TO_ORT_PATH(c.decoder), sess_opts_decoder_);
 
@@ -384,6 +408,21 @@ class OfflineQwen3ASRModel::Impl {
     }
   }
 
+  std::string GpuFilePath(const char *prefix, int32_t max_total_len) const {
+    return DirName(config_.qwen3_asr.decoder) + prefix +
+           std::to_string(max_total_len) + ".onnx";
+  }
+
+  // Checked before decoder.onnx is loaded, so it uses the configured
+  // max_total_len.
+  bool GpuPrefillFilesExist() const {
+    int32_t len = config_.qwen3_asr.max_total_len;
+    return ToLower(config_.provider) == "directml" && len > 0 &&
+           FileExists(GpuFilePath(kGpuPrefillModelPrefix, len)) &&
+           FileExists(GpuFilePath(kGpuDecodeBatchModelPrefix, len)) &&
+           FileExists(DirName(config_.qwen3_asr.decoder) + kKvWriteModel);
+  }
+
   void InitGpuDecode() {
     if (ToLower(config_.provider) != "directml") {
       return;
@@ -412,10 +451,31 @@ class OfflineQwen3ASRModel::Impl {
       decode_sess_ = std::make_unique<Ort::Session>(
           env_, SHERPA_ONNX_TO_ORT_PATH(decode_path), *sess_opts_decode_);
 
+      const std::string prefill_path =
+          GpuFilePath(kGpuPrefillModelPrefix, max_total_len_);
+      if (decode_path == batch_path && FileExists(prefill_path)) {
+        sess_opts_prefill_ =
+            std::make_unique<Ort::SessionOptions>(GetSessionOptions(config_));
+        prefill_sess_ = std::make_unique<Ort::Session>(
+            env_, SHERPA_ONNX_TO_ORT_PATH(prefill_path), *sess_opts_prefill_);
+        if (!CheckGpuPrefillModel()) {
+          prefill_sess_.reset();
+          sess_opts_prefill_.reset();
+        }
+      }
+
       sess_opts_kv_write_ =
           std::make_unique<Ort::SessionOptions>(GetSessionOptions(config_));
       sess_opts_kv_write_->AddFreeDimensionOverrideByName("cache_len",
                                                           max_total_len_);
+      if (prefill_sess_) {
+        // kv_write.onnx then only writes one entry of one row per step: fix
+        // every dimension, or DirectML redoes its shape work on every run
+        // (about 7 ms per step).
+        sess_opts_kv_write_->AddFreeDimensionOverrideByName("batch", 1);
+        sess_opts_kv_write_->AddFreeDimensionOverrideByName("n_rows", 1);
+        sess_opts_kv_write_->AddFreeDimensionOverrideByName("n_write", 1);
+      }
       kv_write_sess_ = std::make_unique<Ort::Session>(
           env_, SHERPA_ONNX_TO_ORT_PATH(kv_write_path), *sess_opts_kv_write_);
 
@@ -440,18 +500,75 @@ class OfflineQwen3ASRModel::Impl {
     }
 
     use_gpu_decode_ = true;
+    use_gpu_prefill_ = prefill_sess_ != nullptr;
     SHERPA_ONNX_LOGE("qwen3-asr: DirectML decoding keeps the KV cache on the "
                      "GPU (%s + %s)",
                      decode_path.c_str(), kKvWriteModel);
+    if (use_gpu_prefill_) {
+      SHERPA_ONNX_LOGE("qwen3-asr: the prefill also runs on the GPU (%s)",
+                       GpuFilePath(kGpuPrefillModelPrefix, max_total_len_)
+                           .c_str());
+    }
+
+    const char *timing = std::getenv("SHERPA_ONNX_QWEN3_TIMING");
+    time_steps_ = timing && std::string(timing) == "1";
   }
 
   void ResetGpuDecode() {
     dml_alloc_.reset();
     dml_mem_info_.reset();
     kv_write_sess_.reset();
+    prefill_sess_.reset();
+    sess_opts_prefill_.reset();
     decode_sess_.reset();
     sess_opts_kv_write_.reset();
     sess_opts_decode_.reset();
+  }
+
+  // The prefill model must take input_ids [1, L], audio_features [1, L, H]
+  // and n_tokens [1], and give logits and every K/V delta of decoder.onnx,
+  // each [1, L, kv_h, hd].
+  bool CheckGpuPrefillModel() {
+    std::vector<std::string> in_names, out_names;
+    std::vector<const char *> in_ptr, out_ptr;
+    GetInputNames(prefill_sess_.get(), &in_names, &in_ptr);
+    GetOutputNames(prefill_sess_.get(), &out_names, &out_ptr);
+    const std::vector<std::string> want_in = {"input_ids", "audio_features",
+                                              "n_tokens"};
+    if (in_names != want_in) {
+      SHERPA_ONNX_LOGE("qwen3-asr: unexpected inputs in the prefill model");
+      return false;
+    }
+    for (const auto &n : decoder_output_names_) {
+      if (IndexOf(out_names, n) < 0) {
+        SHERPA_ONNX_LOGE("qwen3-asr: the prefill model has no output '%s'",
+                         n.c_str());
+        return false;
+      }
+    }
+    auto ids_shape = prefill_sess_->GetInputTypeInfo(0)
+                         .GetTensorTypeAndShapeInfo()
+                         .GetShape();
+    auto audio_shape = prefill_sess_->GetInputTypeInfo(1)
+                           .GetTensorTypeAndShapeInfo()
+                           .GetShape();
+    auto kv_shape = prefill_sess_->GetOutputTypeInfo(IndexOf(
+                                      out_names, decoder_output_names_[1]))
+                        .GetTensorTypeAndShapeInfo()
+                        .GetShape();
+    if (ids_shape != std::vector<int64_t>{1, max_total_len_} ||
+        audio_shape.size() != 3 || audio_shape[1] != max_total_len_ ||
+        audio_shape[2] <= 0 || kv_shape.size() != 4 ||
+        kv_shape[1] != max_total_len_ ||
+        kv_shape[2] != past_key_shape_tpl_[2] ||
+        kv_shape[3] != past_key_shape_tpl_[3]) {
+      SHERPA_ONNX_LOGE(
+          "qwen3-asr: the prefill model was made for another max_total_len "
+          "or model");
+      return false;
+    }
+    prefill_hidden_ = audio_shape[2];
+    return true;
   }
 
   // The decode model must take input_ids, cache_position and every cache of
@@ -563,6 +680,88 @@ class OfflineQwen3ASRModel::Impl {
 
  public:
   bool HasGpuDecode() const { return use_gpu_decode_; }
+  bool HasGpuPrefill() const { return use_gpu_prefill_; }
+
+  // Two KV caches (used in turn) and the step's K/V buffers, on the GPU.
+  std::unique_ptr<GpuDecodeState> AllocGpuState() {
+    auto state = std::make_unique<GpuDecodeState>();
+    const int64_t kv_h = past_key_shape_tpl_[2];
+    const int64_t hd = past_key_shape_tpl_[3];
+    const std::vector<int64_t> cache_shape = {
+        1, static_cast<int64_t>(max_total_len_), kv_h, hd};
+    const std::vector<int64_t> step_shape = {1, 1, kv_h, hd};
+    OrtAllocator *gpu = *dml_alloc_;
+    for (auto &kv : state->kv) {
+      kv.reserve(2 * num_layers_);
+    }
+    state->delta.reserve(2 * num_layers_);
+    for (int32_t j = 0; j < 2 * num_layers_; ++j) {
+      auto type = (j % 2 == 0) ? kv_in_type_ : kv_in_type_v_;
+      state->kv[0].push_back(AllocTensorByElemType(gpu, cache_shape, type));
+      state->kv[1].push_back(AllocTensorByElemType(gpu, cache_shape, type));
+      state->delta.push_back(AllocTensorByElemType(gpu, step_shape, type));
+    }
+    state->cur = 0;
+    return state;
+  }
+
+  std::unique_ptr<GpuDecodeState> PrefillGpu(
+      const std::vector<int64_t> &token_ids, const Ort::Value &audio_features,
+      Ort::Value *logits) {
+    const int64_t L = max_total_len_;
+    const int64_t n = static_cast<int64_t>(token_ids.size());
+    auto audio_info = audio_features.GetTensorTypeAndShapeInfo();
+    auto audio_shape = audio_info.GetShape();
+    if (!use_gpu_prefill_ || n <= 0 || n > L || audio_shape.size() != 3 ||
+        audio_shape[0] != 1 || audio_shape[1] > L ||
+        audio_shape[2] != prefill_hidden_ ||
+        audio_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+      SHERPA_ONNX_LOGE("PrefillGpu: invalid input (tokens %d)",
+                       static_cast<int32_t>(n));
+      SHERPA_ONNX_EXIT(-1);
+    }
+
+    // Pad the prompt and the audio features to L positions, on the CPU.
+    std::vector<int64_t> ids(L, kPrefillPadTokenId);
+    std::copy(token_ids.begin(), token_ids.end(), ids.begin());
+    std::vector<float> audio(static_cast<size_t>(L * prefill_hidden_), 0.0f);
+    std::memcpy(audio.data(), audio_features.GetTensorData<float>(),
+                static_cast<size_t>(audio_shape[1] * prefill_hidden_) *
+                    sizeof(float));
+    int64_t n_tokens[1] = {n};
+    std::array<int64_t, 2> ids_shape = {1, L};
+    std::array<int64_t, 3> audio_pad_shape = {1, L, prefill_hidden_};
+    std::array<int64_t, 1> n_shape = {1};
+    Ort::Value ids_t = Ort::Value::CreateTensor<int64_t>(
+        cpu_mem_info_, ids.data(), ids.size(), ids_shape.data(),
+        ids_shape.size());
+    Ort::Value audio_t = Ort::Value::CreateTensor<float>(
+        cpu_mem_info_, audio.data(), audio.size(), audio_pad_shape.data(),
+        audio_pad_shape.size());
+    Ort::Value n_t = Ort::Value::CreateTensor<int64_t>(
+        cpu_mem_info_, n_tokens, 1, n_shape.data(), n_shape.size());
+
+    auto state = AllocGpuState();
+    Ort::IoBinding binding(*prefill_sess_);
+    binding.BindInput("input_ids", ids_t);
+    binding.BindInput("audio_features", audio_t);
+    binding.BindInput("n_tokens", n_t);
+    binding.BindOutput(decoder_output_names_ptr_[0], cpu_mem_info_);
+    // The K/V of every position is a whole KV cache: write it into kv[0].
+    for (int32_t j = 0; j < 2 * num_layers_; ++j) {
+      binding.BindOutput(gpu_delta_names_[j].c_str(), state->kv[0][j]);
+    }
+    prefill_sess_->Run(Ort::RunOptions{nullptr}, binding);
+    auto outputs = binding.GetOutputValues();
+    // The decode session (maybe another DirectML queue) reads kv[0] next.
+    binding.SynchronizeOutputs();
+    if (outputs.empty()) {
+      SHERPA_ONNX_LOGE("PrefillGpu: empty outputs");
+      SHERPA_ONNX_EXIT(-1);
+    }
+    *logits = std::move(outputs[0]);
+    return state;
+  }
 
   std::unique_ptr<GpuDecodeState> BeginGpuDecode(
       const std::vector<std::pair<Ort::Value, Ort::Value>> &cache_kv,
@@ -586,23 +785,7 @@ class OfflineQwen3ASRModel::Impl {
       SHERPA_ONNX_EXIT(-1);
     }
 
-    auto state = std::make_unique<GpuDecodeState>();
-    const int64_t kv_h = past_key_shape_tpl_[2];
-    const int64_t hd = past_key_shape_tpl_[3];
-    const std::vector<int64_t> cache_shape = {
-        1, static_cast<int64_t>(max_total_len_), kv_h, hd};
-    const std::vector<int64_t> step_shape = {1, 1, kv_h, hd};
-    OrtAllocator *gpu = *dml_alloc_;
-    for (auto &kv : state->kv) {
-      kv.reserve(2 * num_layers_);
-    }
-    state->delta.reserve(2 * num_layers_);
-    for (int32_t j = 0; j < 2 * num_layers_; ++j) {
-      auto type = (j % 2 == 0) ? kv_in_type_ : kv_in_type_v_;
-      state->kv[0].push_back(AllocTensorByElemType(gpu, cache_shape, type));
-      state->kv[1].push_back(AllocTensorByElemType(gpu, cache_shape, type));
-      state->delta.push_back(AllocTensorByElemType(gpu, step_shape, type));
-    }
+    auto state = AllocGpuState();
 
     // Write the prompt's KV entries at [0, num_tokens). The cache inputs are
     // on the CPU, so this run also uploads the cache to the GPU (once per
@@ -649,6 +832,7 @@ class OfflineQwen3ASRModel::Impl {
     }
     std::vector<Ort::Value> &src = state->kv[state->cur];
     std::vector<Ort::Value> &dst = state->kv[1 - state->cur];
+    auto t = Clock::now();
 
     // Small inputs stay on the CPU; ORT copies what the GPU needs.
     int64_t ids[1] = {token_id};
@@ -689,13 +873,16 @@ class OfflineQwen3ASRModel::Impl {
     for (int32_t j = 0; j < 2 * num_layers_; ++j) {
       binding.BindOutput(gpu_delta_names_[j].c_str(), state->delta[j]);
     }
+    if (time_steps_) state->phase_ms[0] += MsSince(&t);
     decode_sess_->Run(Ort::RunOptions{nullptr}, binding);
+    if (time_steps_) state->phase_ms[1] += MsSince(&t);
     auto outputs = binding.GetOutputValues();
     if (outputs.empty()) {
       SHERPA_ONNX_LOGE("ForwardStepGpu: empty outputs");
       SHERPA_ONNX_EXIT(-1);
     }
     Ort::Value logits = std::move(outputs[0]);
+    if (time_steps_) state->phase_ms[2] += MsSince(&t);
 
     // Write the new entries at `pos`: read src, write dst, then swap.
     int64_t idx[2] = {0, pos};
@@ -710,10 +897,12 @@ class OfflineQwen3ASRModel::Impl {
       write.BindOutput(gpu_new_cache_names_[j].c_str(), dst[j]);
     }
     kv_write_sess_->Run(Ort::RunOptions{nullptr}, write);
+    if (time_steps_) state->phase_ms[3] += MsSince(&t);
     // Same as in BeginGpuDecode(): the next step must not read dst before
     // this write is done. Skipping it does not make decoding faster (the
     // step already waits for the logits) and does change the output.
     write.SynchronizeOutputs();
+    if (time_steps_) state->phase_ms[4] += MsSince(&t);
     state->cur = 1 - state->cur;
 
     return logits;
@@ -1174,11 +1363,16 @@ class OfflineQwen3ASRModel::Impl {
   bool use_gpu_decode_ = false;
   bool decode_has_valid_len_ = false;
   bool decode_has_audio_ = false;
+  bool time_steps_ = false;  // SHERPA_ONNX_QWEN3_TIMING=1
   bool decode_has_mask_ = false;
   std::unique_ptr<Ort::SessionOptions> sess_opts_decode_;
   std::unique_ptr<Ort::SessionOptions> sess_opts_kv_write_;
   std::unique_ptr<Ort::Session> decode_sess_;
   std::unique_ptr<Ort::Session> kv_write_sess_;
+  bool use_gpu_prefill_ = false;
+  int64_t prefill_hidden_ = 0;
+  std::unique_ptr<Ort::SessionOptions> sess_opts_prefill_;
+  std::unique_ptr<Ort::Session> prefill_sess_;
   std::unique_ptr<Ort::MemoryInfo> dml_mem_info_;
   std::unique_ptr<Ort::Allocator> dml_alloc_;
   Ort::Value dummy_audio_{nullptr};
@@ -1230,8 +1424,22 @@ void OfflineQwen3ASRModel::ApplyKvDeltaInplace(
   impl_->ApplyKvDeltaInplace(cache_kv, kv_delta, cache_position);
 }
 
+const char *const OfflineQwen3ASRModel::kGpuStepPhaseNames[5] = {
+    "bind", "decode run", "get outputs", "kv_write run", "wait for write"};
+
 bool OfflineQwen3ASRModel::HasGpuDecode() const {
   return impl_->HasGpuDecode();
+}
+
+bool OfflineQwen3ASRModel::HasGpuPrefill() const {
+  return impl_->HasGpuPrefill();
+}
+
+std::unique_ptr<OfflineQwen3ASRModel::GpuDecodeState>
+OfflineQwen3ASRModel::PrefillGpu(const std::vector<int64_t> &token_ids,
+                                 const Ort::Value &audio_features,
+                                 Ort::Value *logits) {
+  return impl_->PrefillGpu(token_ids, audio_features, logits);
 }
 
 std::unique_ptr<OfflineQwen3ASRModel::GpuDecodeState>

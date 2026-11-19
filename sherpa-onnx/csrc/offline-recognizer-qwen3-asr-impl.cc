@@ -838,8 +838,11 @@ OfflineRecognitionResult OfflineRecognizerQwen3ASRImpl::GenerateText(
     return result;
   }
 
-  std::vector<std::pair<Ort::Value, Ort::Value>> cache_kv =
-      model_->CreateEmptyKVCache(1);
+  // With the GPU prefill the KV cache never exists on the CPU.
+  std::vector<std::pair<Ort::Value, Ort::Value>> cache_kv;
+  if (!model_->HasGpuPrefill()) {
+    cache_kv = model_->CreateEmptyKVCache(1);
+  }
   const int32_t model_max_len = model_->GetMaxTotalLen();
   int32_t max_seq_len = model_max_len;
   const int32_t max_total_len_opt =
@@ -960,21 +963,32 @@ OfflineRecognitionResult OfflineRecognizerQwen3ASRImpl::GenerateText(
   const bool log_timing = timing_env && std::string(timing_env) == "1";
   const auto t_prefill = std::chrono::steady_clock::now();
 
-  auto tmp = model_->ForwardLLM(
-      std::move(input_ids_tensor), std::move(audio_features_view),
-      std::move(attention_mask), cache_position, cache_kv);
-  Ort::Value logits = std::move(tmp.first);
-  auto kv_outputs = std::move(tmp.second);
-
-  // DirectML with the static decode model: the KV cache moves to the GPU
-  // after the prefill and stays there; the prefill itself is unchanged.
+  Ort::Value logits{nullptr};
+  // Row of `logits` that holds the last prompt token.
+  int32_t logits_row = context_len - 1;
   std::unique_ptr<OfflineQwen3ASRModel::GpuDecodeState> gpu_state;
-  if (model_->HasGpuDecode()) {
-    gpu_state = model_->BeginGpuDecode(cache_kv, kv_outputs, context_len);
-    kv_outputs.clear();
-    cache_kv.clear();  // the CPU copy is no longer used
+  if (model_->HasGpuPrefill()) {
+    // Fixed-length prefill on the GPU: its K/V output is the KV cache of the
+    // decode steps, and it returns the logits of the last token only.
+    gpu_state = model_->PrefillGpu(source_ids, trimmed_audio_features,
+                                   &logits);
+    logits_row = 0;
   } else {
-    model_->ApplyKvDeltaInplace(&cache_kv, kv_outputs, cache_position);
+    auto tmp = model_->ForwardLLM(
+        std::move(input_ids_tensor), std::move(audio_features_view),
+        std::move(attention_mask), cache_position, cache_kv);
+    logits = std::move(tmp.first);
+    auto kv_outputs = std::move(tmp.second);
+
+    // DirectML with the static decode model: the KV cache moves to the GPU
+    // after the prefill and stays there.
+    if (model_->HasGpuDecode()) {
+      gpu_state = model_->BeginGpuDecode(cache_kv, kv_outputs, context_len);
+      kv_outputs.clear();
+      cache_kv.clear();  // the CPU copy is no longer used
+    } else {
+      model_->ApplyKvDeltaInplace(&cache_kv, kv_outputs, cache_position);
+    }
   }
   const auto t_decode = std::chrono::steady_clock::now();
   int32_t num_steps = 0;
@@ -991,7 +1005,7 @@ OfflineRecognitionResult OfflineRecognizerQwen3ASRImpl::GenerateText(
   }
 
   const int32_t time_dim = static_cast<int32_t>(log_shape[1]);
-  const int32_t last_idx = context_len - 1;
+  const int32_t last_idx = logits_row;
   if (last_idx >= time_dim) {
     if (config_.model_config.debug) {
       SHERPA_ONNX_LOGE(
@@ -1137,6 +1151,20 @@ OfflineRecognitionResult OfflineRecognizerQwen3ASRImpl::GenerateText(
         context_len, prefill_ms, num_steps,
         num_steps > 0 ? decode_ms / num_steps : 0.0,
         gpu_state ? "gpu kv cache" : "cpu kv cache");
+    if (gpu_state && num_steps > 0) {
+      const auto &ph = gpu_state->phase_ms;
+      double in_model = 0;
+      for (double v : ph) in_model += v;
+      SHERPA_ONNX_LOGE(
+          "qwen3-asr timing per step (ms): %s %.2f, %s %.2f, %s %.2f, "
+          "%s %.2f, %s %.2f, outside the model %.2f",
+          OfflineQwen3ASRModel::kGpuStepPhaseNames[0], ph[0] / num_steps,
+          OfflineQwen3ASRModel::kGpuStepPhaseNames[1], ph[1] / num_steps,
+          OfflineQwen3ASRModel::kGpuStepPhaseNames[2], ph[2] / num_steps,
+          OfflineQwen3ASRModel::kGpuStepPhaseNames[3], ph[3] / num_steps,
+          OfflineQwen3ASRModel::kGpuStepPhaseNames[4], ph[4] / num_steps,
+          (decode_ms - in_model) / num_steps);
+    }
   }
 
   std::vector<int64_t> cleaned_ids = generated_ids;

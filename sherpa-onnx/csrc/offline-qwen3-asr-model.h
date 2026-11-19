@@ -98,7 +98,13 @@ class OfflineQwen3ASRModel {
     // Output of one decode step, [1, 1, kv_h, hd] each, on the GPU.
     std::vector<Ort::Value> delta;
     int32_t cur = 0;
+    // With SHERPA_ONNX_QWEN3_TIMING=1: time spent in ForwardStepGpu() per
+    // phase, summed over the steps (ms). See kGpuStepPhaseNames.
+    std::array<double, 5> phase_ms{};
   };
+
+  /** Names of GpuDecodeState::phase_ms, for logging. */
+  static const char *const kGpuStepPhaseNames[5];
 
   /** True if decoding runs on the GPU path: provider is directml and the
    * model directory has decoder.decode-L<max_total_len>.onnx and
@@ -119,6 +125,27 @@ class OfflineQwen3ASRModel {
       const std::vector<std::pair<Ort::Value, Ort::Value>> &cache_kv,
       const std::vector<std::pair<Ort::Value, Ort::Value>> &kv_delta,
       int32_t num_tokens);
+
+  /** True if the prefill also runs on the GPU path: HasGpuDecode() and the
+   * model directory has decoder.prefill-L<max_total_len>.onnx (see
+   * export_prefill.py).
+   */
+  bool HasGpuPrefill() const;
+
+  /** Prefill on the GPU, instead of ForwardLLM() + BeginGpuDecode().
+   *
+   * The prompt is padded to max_total_len tokens; the K/V output is written
+   * straight into the KV cache of the returned state.
+   *
+   * @param token_ids  The prompt, at most max_total_len tokens.
+   * @param audio_features  Encoder output of shape (1, A, hidden_size),
+   *                        float32, on the CPU.
+   * @param logits  Receives the logits of the last prompt token, of shape
+   *                (1, 1, vocab_size), on the CPU.
+   */
+  std::unique_ptr<GpuDecodeState> PrefillGpu(
+      const std::vector<int64_t> &token_ids, const Ort::Value &audio_features,
+      Ort::Value *logits);
 
   /** One decode step on the GPU path.
    *
