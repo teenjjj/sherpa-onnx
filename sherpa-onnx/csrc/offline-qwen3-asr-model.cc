@@ -187,32 +187,57 @@ class OfflineQwen3ASRModel::Impl {
             Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault)),
         is_cpu_provider_(config.provider == "cpu" || config.provider.empty()) {
     const auto &c = config_.qwen3_asr;
+    const char *timing = std::getenv("SHERPA_ONNX_QWEN3_TIMING");
+    time_steps_ = timing && std::string(timing) == "1";
+    auto t = Clock::now();
 
     conv_sess_ = std::make_unique<Ort::Session>(
         env_, SHERPA_ONNX_TO_ORT_PATH(c.conv_frontend), sess_opts_conv_);
 
     InitConvFrontend(nullptr, 0);
+    const double conv_ms = MsSince(&t);
 
     encoder_sess_ = std::make_unique<Ort::Session>(
         env_, SHERPA_ONNX_TO_ORT_PATH(c.encoder), sess_opts_encoder_);
 
     InitEncoder(nullptr, 0);
+    const double encoder_ms = MsSince(&t);
 
-    if (GpuPrefillFilesExist()) {
-      // decoder.onnx is then not used on the GPU; keep its weights in CPU
-      // memory instead of the GPU (it is still the fallback).
-      OfflineModelConfig cpu = config;
-      cpu.provider = "cpu";
-      sess_opts_decoder_ = GetSessionOptions(cpu);
+    // With the GPU prefill, decoder.onnx is never run: the prefill and the
+    // decode steps both use the GPU models. Loading it anyway took 16-22 s
+    // and about 3 GB of memory, so it is loaded only if the GPU prefill
+    // cannot be set up; until then its names and shapes come from the decode
+    // model.
+    const bool skip_decoder = GpuPrefillFilesExist();
+    if (skip_decoder) {
+      max_total_len_ = c.max_total_len;
+    } else {
+      LoadDecoder();
     }
-    decoder_sess_ = std::make_unique<Ort::Session>(
-        env_, SHERPA_ONNX_TO_ORT_PATH(c.decoder), sess_opts_decoder_);
-
-    InitDecoder(nullptr, 0);
+    const double decoder_ms = MsSince(&t);
 
     InitIoBindingConfig();
 
     InitGpuDecode();
+    if (skip_decoder && !use_gpu_prefill_) {
+      SHERPA_ONNX_LOGE("qwen3-asr: the GPU prefill cannot be used; loading %s",
+                       c.decoder.c_str());
+      ResetGpuDecode();
+      use_gpu_decode_ = false;
+      LoadDecoder();
+      InitGpuDecode();
+    }
+
+    if (time_steps_) {
+      SHERPA_ONNX_LOGE(
+          "qwen3-asr load timing (s): conv_frontend %.1f, encoder %.1f, "
+          "decoder.onnx %.1f (%s), decode model %.1f, prefill model %.1f, "
+          "kv_write %.1f",
+          conv_ms / 1000, encoder_ms / 1000, decoder_ms / 1000,
+          decoder_sess_ ? config_.provider.c_str() : "not loaded",
+          gpu_load_ms_[0] / 1000, gpu_load_ms_[1] / 1000,
+          gpu_load_ms_[2] / 1000);
+    }
   }
 
   template <typename Manager>
@@ -336,6 +361,67 @@ class OfflineQwen3ASRModel::Impl {
     }
   }
 
+  void LoadDecoder() {
+    decoder_sess_ = std::make_unique<Ort::Session>(
+        env_, SHERPA_ONNX_TO_ORT_PATH(config_.qwen3_asr.decoder),
+        sess_opts_decoder_);
+    InitDecoder(nullptr, 0);
+  }
+
+  // Used instead of decoder.onnx when it is not loaded. The decode model has
+  // the same input and output names, except that audio_features and
+  // attention_mask are not inputs: their entries are placeholders, which
+  // nothing feeds (the decode model does not take them).
+  bool InitDecoderInfoFromDecodeModel() {
+    std::vector<std::string> in, out;
+    std::vector<const char *> in_ptr, out_ptr;
+    GetInputNames(decode_sess_.get(), &in, &in_ptr);
+    GetOutputNames(decode_sess_.get(), &out, &out_ptr);
+    // inputs: input_ids, cache_position, 2 caches per layer
+    // outputs: logits, 2 deltas per layer
+    if (out.size() < 3 || (out.size() - 1) % 2 != 0 ||
+        in.size() != out.size() + 1 || in[1] != "cache_position") {
+      SHERPA_ONNX_LOGE(
+          "qwen3-asr: unexpected inputs or outputs in the decode model");
+      return false;
+    }
+    num_layers_ = static_cast<int32_t>((out.size() - 1) / 2);
+
+    decoder_input_names_ = {in[0], "audio_features", "attention_mask", in[1]};
+    decoder_input_names_.insert(decoder_input_names_.end(), in.begin() + 2,
+                                in.end());
+    decoder_output_names_ = std::move(out);
+    decoder_input_names_ptr_.clear();
+    for (const auto &n : decoder_input_names_) {
+      decoder_input_names_ptr_.push_back(n.c_str());
+    }
+    decoder_output_names_ptr_.clear();
+    for (const auto &n : decoder_output_names_) {
+      decoder_output_names_ptr_.push_back(n.c_str());
+    }
+
+    past_key_shape_tpl_ = decode_sess_->GetInputTypeInfo(2)
+                              .GetTensorTypeAndShapeInfo()
+                              .GetShape();
+    if (past_key_shape_tpl_.size() != 4 || past_key_shape_tpl_[1] <= 0) {
+      SHERPA_ONNX_LOGE("qwen3-asr: the cache of the decode model must have a "
+                       "fixed length");
+      return false;
+    }
+    max_total_len_ = static_cast<int32_t>(past_key_shape_tpl_[1]);
+    kv_in_type_ = GetSessionInputElemType(decode_sess_.get(), 2);
+    kv_in_type_v_ = GetSessionInputElemType(decode_sess_.get(), 3);
+    for (auto type : {kv_in_type_, kv_in_type_v_}) {
+      if (type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT &&
+          type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+        SHERPA_ONNX_LOGE("qwen3-asr: decode model cache elem_type=%d not "
+                         "supported", static_cast<int>(type));
+        return false;
+      }
+    }
+    return true;
+  }
+
   void InitDecoder(void *model_data, size_t model_data_length) {
     if (model_data) {
       decoder_sess_ = std::make_unique<Ort::Session>(
@@ -446,10 +532,16 @@ class OfflineQwen3ASRModel::Impl {
     }
 
     try {
+      auto t = Clock::now();
       sess_opts_decode_ =
           std::make_unique<Ort::SessionOptions>(GetSessionOptions(config_));
       decode_sess_ = std::make_unique<Ort::Session>(
           env_, SHERPA_ONNX_TO_ORT_PATH(decode_path), *sess_opts_decode_);
+      gpu_load_ms_[0] = MsSince(&t);
+      if (!decoder_sess_ && !InitDecoderInfoFromDecodeModel()) {
+        ResetGpuDecode();
+        return;
+      }
 
       const std::string prefill_path =
           GpuFilePath(kGpuPrefillModelPrefix, max_total_len_);
@@ -463,6 +555,7 @@ class OfflineQwen3ASRModel::Impl {
           sess_opts_prefill_.reset();
         }
       }
+      gpu_load_ms_[1] = MsSince(&t);
 
       sess_opts_kv_write_ =
           std::make_unique<Ort::SessionOptions>(GetSessionOptions(config_));
@@ -478,6 +571,7 @@ class OfflineQwen3ASRModel::Impl {
       }
       kv_write_sess_ = std::make_unique<Ort::Session>(
           env_, SHERPA_ONNX_TO_ORT_PATH(kv_write_path), *sess_opts_kv_write_);
+      gpu_load_ms_[2] = MsSince(&t);
 
       if (!CheckGpuDecodeModels()) {
         ResetGpuDecode();
@@ -509,9 +603,6 @@ class OfflineQwen3ASRModel::Impl {
                        GpuFilePath(kGpuPrefillModelPrefix, max_total_len_)
                            .c_str());
     }
-
-    const char *timing = std::getenv("SHERPA_ONNX_QWEN3_TIMING");
-    time_steps_ = timing && std::string(timing) == "1";
   }
 
   void ResetGpuDecode() {
@@ -980,6 +1071,10 @@ class OfflineQwen3ASRModel::Impl {
   ForwardLLM(Ort::Value input_ids, Ort::Value audio_features,
              Ort::Value attention_mask, const Ort::Value &cache_position,
              const std::vector<std::pair<Ort::Value, Ort::Value>> &cache_kv) {
+    if (!decoder_sess_) {
+      SHERPA_ONNX_LOGE("ForwardLLM: decoder.onnx is not loaded (GPU prefill)");
+      SHERPA_ONNX_EXIT(-1);
+    }
     if (static_cast<int32_t>(cache_kv.size()) != num_layers_) {
       SHERPA_ONNX_LOGE("ForwardLLM: cache_kv size (%zu) != num_layers (%d)",
                        cache_kv.size(), num_layers_);
@@ -1364,6 +1459,8 @@ class OfflineQwen3ASRModel::Impl {
   bool decode_has_valid_len_ = false;
   bool decode_has_audio_ = false;
   bool time_steps_ = false;  // SHERPA_ONNX_QWEN3_TIMING=1
+  // Load time of the decode, prefill and kv_write sessions (ms).
+  std::array<double, 3> gpu_load_ms_{};
   bool decode_has_mask_ = false;
   std::unique_ptr<Ort::SessionOptions> sess_opts_decode_;
   std::unique_ptr<Ort::SessionOptions> sess_opts_kv_write_;
