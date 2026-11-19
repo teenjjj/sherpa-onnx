@@ -29,10 +29,19 @@ function(download_kaldi_native_fbank)
     endif()
   endforeach()
 
+  # The Whisper feature computer of v1.23.0 uses a slow FFT (400 points
+  # split down to 25-point DFTs); the patched copy uses kissfft instead.
+  # Used by models with Whisper features, e.g. Qwen3-ASR.
+  set(kaldi_native_fbank_whisper_feature
+    ${CMAKE_CURRENT_LIST_DIR}/patches/kaldi-native-fbank-whisper-feature.cc)
+
   FetchContent_Declare(kaldi_native_fbank
     URL
       ${kaldi_native_fbank_URL}
     URL_HASH          ${kaldi_native_fbank_HASH}
+    PATCH_COMMAND
+      ${CMAKE_COMMAND} -E copy ${kaldi_native_fbank_whisper_feature}
+        <SOURCE_DIR>/kaldi-native-fbank/csrc/whisper-feature.cc
   )
 
   FetchContent_GetProperties(kaldi_native_fbank)
