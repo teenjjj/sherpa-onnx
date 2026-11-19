@@ -47,6 +47,15 @@ constexpr int32_t kQwen3ChunkSize = 100;
 // match the feature extractor (`WhisperTag` dim), `NormalizeWhisperFeatures`
 // row width, and the last dimension of the conv-frontend ONNX input.
 constexpr int32_t kQwen3MelDim = 128;
+// With the GPU prefill (DirectML), features of up to 30 s are padded with
+// zeros to this many frames before the conv frontend, so the conv frontend and
+// the encoder always see the same shapes: DirectML then does not redo its
+// shape work for every segment (encoder + conv frontend about 110 ms -> 30 ms
+// per segment). The result does not change: the conv frontend handles every
+// chunk of kQwen3ChunkSize frames on its own (and itself pads the last chunk
+// with zeros), and the encoder masks the padded tokens, whose output is zero
+// and removed by TrimAudioFeatures().
+constexpr int32_t kQwen3GpuPadFrames = 3000;
 
 // Qwen3-ASR hotwords are placed in the system-role segment of the chat template
 constexpr char kQwen3SystemPromptPrefix[] = "<|im_start|>system\n";
@@ -1264,12 +1273,17 @@ void OfflineRecognizerQwen3ASRImpl::Decode(OfflineStream *stream) const {
 
   int32_t F = kQwen3MelDim;
   int32_t feat_frames = num_frames;
+  int32_t conv_in_frames = feat_frames;
+  if (model_->HasGpuPrefill() && feat_frames < kQwen3GpuPadFrames) {
+    conv_in_frames = kQwen3GpuPadFrames;
+    f.resize(static_cast<size_t>(conv_in_frames) * F, 0.0f);
+  }
 
-  std::array<int64_t, 3> conv_input_shape{1, static_cast<int64_t>(feat_frames),
-                                          static_cast<int64_t>(F)};
+  std::array<int64_t, 3> conv_input_shape{
+      1, static_cast<int64_t>(conv_in_frames), static_cast<int64_t>(F)};
 
   Ort::Value conv_input = Ort::Value::CreateTensor<float>(
-      memory_info, f.data(), static_cast<size_t>(feat_frames) * F,
+      memory_info, f.data(), static_cast<size_t>(conv_in_frames) * F,
       conv_input_shape.data(), conv_input_shape.size());
 
   Ort::Value conv_output = model_->ForwardConvFrontend(std::move(conv_input));
