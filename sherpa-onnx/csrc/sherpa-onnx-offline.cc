@@ -181,6 +181,10 @@ for a list of pre-trained models to download.
     ss.push_back(std::move(s));
     ss_pointers.push_back(ss.back().get());
   }
+  fprintf(stderr, "read waves and computed features in %.3f s\n",
+          std::chrono::duration<float>(std::chrono::steady_clock::now() -
+                                       begin)
+              .count());
 
   recognizer.DecodeStreams(ss_pointers.data(), ss_pointers.size());
 

@@ -1222,6 +1222,19 @@ void OfflineRecognizerQwen3ASRImpl::Decode(OfflineStream *stream) const {
   auto memory_info =
       Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
 
+  // SHERPA_ONNX_QWEN3_TIMING=1 also logs the time of the audio part:
+  // features, conv frontend and encoder.
+  const char *timing_env = std::getenv("SHERPA_ONNX_QWEN3_TIMING");
+  const bool log_timing = timing_env && std::string(timing_env) == "1";
+  const auto t_start = std::chrono::steady_clock::now();
+  auto t = t_start;
+  auto ms_since = [&t]() {
+    auto now = std::chrono::steady_clock::now();
+    double ms = std::chrono::duration<double, std::milli>(now - t).count();
+    t = now;
+    return ms;
+  };
+
   std::vector<float> f = stream->GetFrames();
   if (f.empty()) {
     OfflineRecognitionResult r;
@@ -1247,6 +1260,7 @@ void OfflineRecognizerQwen3ASRImpl::Decode(OfflineStream *stream) const {
   }
 
   NormalizeWhisperFeatures(f.data(), num_frames, kQwen3MelDim);
+  const double features_ms = ms_since();
 
   int32_t F = kQwen3MelDim;
   int32_t feat_frames = num_frames;
@@ -1259,6 +1273,7 @@ void OfflineRecognizerQwen3ASRImpl::Decode(OfflineStream *stream) const {
       conv_input_shape.data(), conv_input_shape.size());
 
   Ort::Value conv_output = model_->ForwardConvFrontend(std::move(conv_input));
+  const double conv_ms = ms_since();
 
   auto conv_shape = conv_output.GetTensorTypeAndShapeInfo().GetShape();
   if (conv_shape.size() < 3 || conv_shape[1] <= 0) {
@@ -1284,6 +1299,13 @@ void OfflineRecognizerQwen3ASRImpl::Decode(OfflineStream *stream) const {
 
   Ort::Value audio_features = model_->ForwardEncoder(
       std::move(conv_output), std::move(feature_attention_mask));
+  if (log_timing) {
+    const double encoder_ms = ms_since();
+    SHERPA_ONNX_LOGE(
+        "qwen3-asr audio timing: %d frames, features %.1f ms, conv %.1f ms, "
+        "encoder %.1f ms",
+        feat_frames, features_ms, conv_ms, encoder_ms);
+  }
 
   if (config_.model_config.debug) {
     SHERPA_ONNX_LOGE(
@@ -1298,6 +1320,12 @@ void OfflineRecognizerQwen3ASRImpl::Decode(OfflineStream *stream) const {
   r.text = ApplyHomophoneReplacer(std::move(r.text));
 
   stream->SetResult(r);
+  if (log_timing) {
+    SHERPA_ONNX_LOGE("qwen3-asr segment total: %.1f ms",
+                     std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - t_start)
+                         .count());
+  }
 }
 
 #if __ANDROID_API__ >= 9
