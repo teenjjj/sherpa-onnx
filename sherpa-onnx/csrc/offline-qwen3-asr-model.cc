@@ -581,7 +581,7 @@ class OfflineQwen3ASRModel::Impl {
       // GPU tensors (the KV cache) are allocated with the DirectML allocator
       // of the decode session.
       dml_mem_info_ = std::make_unique<Ort::MemoryInfo>(
-          "DML", OrtDeviceAllocator, 0, OrtMemTypeDefault);
+          "DML", OrtDeviceAllocator, DirectMLDeviceId(), OrtMemTypeDefault);
       dml_alloc_ =
           std::make_unique<Ort::Allocator>(*decode_sess_, *dml_mem_info_);
     } catch (const Ort::Exception &e) {

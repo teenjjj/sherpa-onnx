@@ -26,6 +26,10 @@
 #endif
 
 #if defined(_WIN32) && SHERPA_ONNX_ENABLE_DIRECTML == 1
+#include <dxgi1_6.h>
+
+#include <cstdlib>
+
 #include "dml_provider_factory.h"  // NOLINT
 #endif
 
@@ -34,6 +38,63 @@
 #endif
 
 namespace sherpa_onnx {
+
+#if defined(_WIN32) && SHERPA_ONNX_ENABLE_DIRECTML == 1
+// The device id of the DirectML EP is an index in IDXGIFactory1::EnumAdapters1
+// order, where adapter 0 is the one driving the main display: on a laptop
+// with an integrated and a discrete GPU, often the integrated one. Use the
+// GPU Windows picks for "high performance" instead.
+static int32_t FindDirectMLDeviceId() {
+  const char *env = std::getenv("SHERPA_ONNX_DIRECTML_DEVICE_ID");
+  if (env && *env) {
+    int32_t id = std::atoi(env);
+    SHERPA_ONNX_LOGE("DirectML device %d (SHERPA_ONNX_DIRECTML_DEVICE_ID)", id);
+    return id;
+  }
+
+  IDXGIFactory6 *factory = nullptr;
+  if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory6),
+                                reinterpret_cast<void **>(&factory)))) {
+    return 0;  // before Windows 10 1803: keep the default
+  }
+
+  int32_t ans = 0;
+  IDXGIAdapter1 *best = nullptr;
+  if (SUCCEEDED(factory->EnumAdapterByGpuPreference(
+          0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, __uuidof(IDXGIAdapter1),
+          reinterpret_cast<void **>(&best)))) {
+    DXGI_ADAPTER_DESC1 want;
+    if (SUCCEEDED(best->GetDesc1(&want))) {
+      IDXGIAdapter1 *adapter = nullptr;
+      for (UINT i = 0;
+           factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+        DXGI_ADAPTER_DESC1 desc;
+        bool same = SUCCEEDED(adapter->GetDesc1(&desc)) &&
+                    desc.AdapterLuid.LowPart == want.AdapterLuid.LowPart &&
+                    desc.AdapterLuid.HighPart == want.AdapterLuid.HighPart;
+        adapter->Release();
+        if (same) {
+          ans = static_cast<int32_t>(i);
+          break;
+        }
+      }
+      SHERPA_ONNX_LOGE("DirectML device %d: %ls", ans, want.Description);
+    }
+    best->Release();
+  }
+  factory->Release();
+  return ans;
+}
+#endif
+
+int32_t DirectMLDeviceId() {
+#if defined(_WIN32) && SHERPA_ONNX_ENABLE_DIRECTML == 1
+  static const int32_t id = FindDirectMLDeviceId();
+  return id;
+#else
+  return 0;
+#endif
+}
 
 static void OrtStatusFailure(OrtStatus *status, const char *s) {
   const auto &api = Ort::GetApi();
@@ -443,7 +504,7 @@ Ort::SessionOptions GetSessionOptionsImpl(
 #if defined(_WIN32) && SHERPA_ONNX_ENABLE_DIRECTML == 1
       sess_opts.DisableMemPattern();
       sess_opts.SetExecutionMode(ORT_SEQUENTIAL);
-      int32_t device_id = 0;
+      int32_t device_id = DirectMLDeviceId();
       OrtStatus *status =
           OrtSessionOptionsAppendExecutionProvider_DML(sess_opts, device_id);
       if (status) {

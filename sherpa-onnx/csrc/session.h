@@ -25,6 +25,12 @@ std::unordered_map<std::string, std::string> BuildCudaProviderOptions(
     std::unordered_map<std::string, std::string> config, int32_t device_id,
     OrtCudnnConvAlgoSearch cudnn_conv_algo_search);
 
+// The DirectML device id (DXGI adapter index) sherpa-onnx uses: the GPU
+// Windows picks for "high performance", or SHERPA_ONNX_DIRECTML_DEVICE_ID if
+// set. 0 when DirectML is not enabled. Tensors allocated for DirectML
+// sessions must use the same id.
+int32_t DirectMLDeviceId();
+
 Ort::SessionOptions GetSessionOptionsImpl(
     int32_t num_threads, const std::string &provider_str,
     const ProviderConfig *provider_config = nullptr);

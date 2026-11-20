@@ -371,6 +371,11 @@ if(TARGET directml)
     target_link_libraries(sherpa-onnx-core directml)
 endif()
 
+if(WIN32 AND SHERPA_ONNX_ENABLE_DIRECTML)
+    # DXGI: pick the high-performance GPU for DirectML (session.cc)
+    target_link_libraries(sherpa-onnx-core dxgi.lib)
+endif()
+
 set_target_properties(
     sherpa-onnx-core
   PROPERTIES
