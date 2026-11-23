@@ -98,6 +98,10 @@ class OfflineQwen3ASRModel {
     // Output of one decode step, [1, 1, kv_h, hd] each, on the GPU.
     std::vector<Ort::Value> delta;
     int32_t cur = 0;
+    // Batching: rows of kv and delta (one segment each), and the prefill
+    // output of one segment, [1, max_total_len, kv_h, hd] each.
+    int32_t rows = 1;
+    std::vector<Ort::Value> row;
     // With SHERPA_ONNX_QWEN3_TIMING=1: time spent in ForwardStepGpu() per
     // phase, summed over the steps (ms). See kGpuStepPhaseNames.
     std::array<double, 5> phase_ms{};
@@ -160,6 +164,34 @@ class OfflineQwen3ASRModel {
    */
   Ort::Value ForwardStepGpu(GpuDecodeState *state, int64_t token_id,
                             int64_t pos);
+
+  /** Number of segments decoded at once on the GPU path (1 = no batching).
+   * See decoder.batch-B<n> in offline-qwen3-asr-model.cc. When > 1, decode
+   * with GpuBatchState(), PrefillGpuRow() and ForwardStepGpuBatch(); the
+   * one-segment calls above cannot be used.
+   */
+  int32_t GpuBatchSize() const;
+
+  /** The KV caches of GpuBatchSize() rows, kept by the model. */
+  GpuDecodeState *GpuBatchState();
+
+  /** Prefill one segment (like PrefillGpu()) into row `row` of `state`.
+   *
+   * @param logits  Receives the logits of the last prompt token, of shape
+   *                (1, 1, vocab_size), on the CPU.
+   */
+  void PrefillGpuRow(GpuDecodeState *state, int32_t row,
+                     const std::vector<int64_t> &token_ids,
+                     const Ort::Value &audio_features, Ort::Value *logits);
+
+  /** One decode step of every row of `state`: token ids[r] at position
+   * pos[r]. Rows not in use take any token at position 0.
+   *
+   * @return Logits of shape (rows, 1, vocab_size), on the CPU.
+   */
+  Ort::Value ForwardStepGpuBatch(GpuDecodeState *state,
+                                 const std::vector<int64_t> &ids,
+                                 const std::vector<int64_t> &pos);
 
   /** Return the maximum total sequence length (from metadata or config)
    */

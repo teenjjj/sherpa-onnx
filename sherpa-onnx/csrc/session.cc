@@ -96,6 +96,39 @@ int32_t DirectMLDeviceId() {
 #endif
 }
 
+int64_t DirectMLAvailableMemoryMB() {
+#if defined(_WIN32) && SHERPA_ONNX_ENABLE_DIRECTML == 1
+  IDXGIFactory1 *factory = nullptr;
+  if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1),
+                                reinterpret_cast<void **>(&factory)))) {
+    return -1;
+  }
+  int64_t ans = -1;
+  IDXGIAdapter1 *adapter = nullptr;
+  if (factory->EnumAdapters1(static_cast<UINT>(DirectMLDeviceId()),
+                             &adapter) != DXGI_ERROR_NOT_FOUND) {
+    IDXGIAdapter3 *adapter3 = nullptr;
+    if (SUCCEEDED(adapter->QueryInterface(
+            __uuidof(IDXGIAdapter3), reinterpret_cast<void **>(&adapter3)))) {
+      DXGI_QUERY_VIDEO_MEMORY_INFO info;
+      if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(
+              0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
+        ans = info.Budget > info.CurrentUsage
+                  ? static_cast<int64_t>((info.Budget - info.CurrentUsage) >>
+                                         20)
+                  : 0;
+      }
+      adapter3->Release();
+    }
+    adapter->Release();
+  }
+  factory->Release();
+  return ans;
+#else
+  return -1;
+#endif
+}
+
 static void OrtStatusFailure(OrtStatus *status, const char *s) {
   const auto &api = Ort::GetApi();
   const char *msg = api.GetErrorMessage(status);

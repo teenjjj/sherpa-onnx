@@ -5,6 +5,7 @@
 #ifndef SHERPA_ONNX_CSRC_SESSION_H_
 #define SHERPA_ONNX_CSRC_SESSION_H_
 
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 
@@ -30,6 +31,12 @@ std::unordered_map<std::string, std::string> BuildCudaProviderOptions(
 // set. 0 when DirectML is not enabled. Tensors allocated for DirectML
 // sessions must use the same id.
 int32_t DirectMLDeviceId();
+
+// Video memory (MB) this process can still use on the DirectML device: the
+// OS budget minus what the process already uses (IDXGIAdapter3::
+// QueryVideoMemoryInfo, local segment group). -1 if unknown or DirectML is not
+// enabled.
+int64_t DirectMLAvailableMemoryMB();
 
 Ort::SessionOptions GetSessionOptionsImpl(
     int32_t num_threads, const std::string &provider_str,

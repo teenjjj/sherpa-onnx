@@ -135,6 +135,15 @@ constexpr const char *kKvWriteModel = "kv_write.onnx";
 // DirectML wants Slice/Expand parameters in CPU memory.
 constexpr const char *kKvValidLenInput = "kv_valid_len";
 constexpr const char *kWriteIdxInput = "write_idx";
+// decoder.batch-B<n>-L<len>.onnx: the same decode model for n segments at once
+// (export_batch_decoder.py --batch n), each segment in its own row of the KV
+// cache and at its own position. Needs the GPU prefill, which fills one row.
+// The largest n whose KV caches fit in the free video memory is used (see
+// FitGpuBatch()); SHERPA_ONNX_QWEN3_BATCH=n picks it by hand (1 = off).
+constexpr const char *kGpuDecodeBatchPrefix = "decoder.batch-B";
+constexpr int32_t kGpuBatchSizes[] = {8, 4};
+// Video memory to leave free besides the KV caches (MB).
+constexpr int64_t kGpuBatchMarginMB = 1024;
 
 using Clock = std::chrono::steady_clock;
 
@@ -520,8 +529,25 @@ class OfflineQwen3ASRModel::Impl {
                                    ".onnx";
     const std::string patched_path = dir + kGpuDecodeModelPrefix + len +
                                      ".onnx";
-    const std::string decode_path =
-        FileExists(batch_path) ? batch_path : patched_path;
+    const std::string prefill_path =
+        GpuFilePath(kGpuPrefillModelPrefix, max_total_len_);
+    const bool batch_model = FileExists(batch_path);
+    std::string decode_path = batch_model ? batch_path : patched_path;
+
+    // Several segments per decode step: start from the largest model file
+    // (or the one asked for); FitGpuBatch() may go down once the weights are
+    // on the GPU.
+    const int32_t want = force_gpu_batch1_ ? 1 : RequestedGpuBatch();
+    int32_t batch = 1;
+    if (batch_model && FileExists(prefill_path) && want != 1) {
+      for (int32_t n : kGpuBatchSizes) {
+        if ((want == 0 || n <= want) && FileExists(GpuBatchPath(n))) {
+          batch = n;
+          decode_path = GpuBatchPath(n);
+          break;
+        }
+      }
+    }
     const std::string kv_write_path = dir + kKvWriteModel;
     if (!FileExists(decode_path) || !FileExists(kv_write_path)) {
       SHERPA_ONNX_LOGE(
@@ -543,9 +569,7 @@ class OfflineQwen3ASRModel::Impl {
         return;
       }
 
-      const std::string prefill_path =
-          GpuFilePath(kGpuPrefillModelPrefix, max_total_len_);
-      if (decode_path == batch_path && FileExists(prefill_path)) {
+      if (batch_model && FileExists(prefill_path)) {
         sess_opts_prefill_ =
             std::make_unique<Ort::SessionOptions>(GetSessionOptions(config_));
         prefill_sess_ = std::make_unique<Ort::Session>(
@@ -557,20 +581,59 @@ class OfflineQwen3ASRModel::Impl {
       }
       gpu_load_ms_[1] = MsSince(&t);
 
+      if (batch > 1 && !prefill_sess_) {
+        // Each segment gets into its row through the GPU prefill.
+        SHERPA_ONNX_LOGE("qwen3-asr: no GPU prefill, decoding one segment at "
+                         "a time");
+        ResetGpuDecode();
+        force_gpu_batch1_ = true;
+        InitGpuDecode();
+        return;
+      }
+      if (batch > 1 && want == 0) {
+        const int32_t fit = FitGpuBatch(batch);
+        if (fit != batch) {
+          decode_sess_.reset();  // frees its weights first
+          decode_path = fit > 1 ? GpuBatchPath(fit) : batch_path;
+          decode_sess_ = std::make_unique<Ort::Session>(
+              env_, SHERPA_ONNX_TO_ORT_PATH(decode_path), *sess_opts_decode_);
+          if (!decoder_sess_ && !InitDecoderInfoFromDecodeModel()) {
+            ResetGpuDecode();
+            return;
+          }
+          batch = fit;
+        }
+      }
+      gpu_batch_ = batch;
+
       sess_opts_kv_write_ =
           std::make_unique<Ort::SessionOptions>(GetSessionOptions(config_));
       sess_opts_kv_write_->AddFreeDimensionOverrideByName("cache_len",
                                                           max_total_len_);
       if (prefill_sess_) {
-        // kv_write.onnx then only writes one entry of one row per step: fix
+        // kv_write.onnx then only writes one entry of each row per step: fix
         // every dimension, or DirectML redoes its shape work on every run
         // (about 7 ms per step).
-        sess_opts_kv_write_->AddFreeDimensionOverrideByName("batch", 1);
-        sess_opts_kv_write_->AddFreeDimensionOverrideByName("n_rows", 1);
+        sess_opts_kv_write_->AddFreeDimensionOverrideByName("batch", batch);
+        sess_opts_kv_write_->AddFreeDimensionOverrideByName("n_rows", batch);
         sess_opts_kv_write_->AddFreeDimensionOverrideByName("n_write", 1);
       }
       kv_write_sess_ = std::make_unique<Ort::Session>(
           env_, SHERPA_ONNX_TO_ORT_PATH(kv_write_path), *sess_opts_kv_write_);
+      if (batch > 1) {
+        // The same model, to copy a prefilled cache (all entries of one
+        // segment) into its row.
+        sess_opts_kv_row_ =
+            std::make_unique<Ort::SessionOptions>(GetSessionOptions(config_));
+        sess_opts_kv_row_->AddFreeDimensionOverrideByName("cache_len",
+                                                          max_total_len_);
+        sess_opts_kv_row_->AddFreeDimensionOverrideByName("batch", batch);
+        sess_opts_kv_row_->AddFreeDimensionOverrideByName("n_rows", 1);
+        sess_opts_kv_row_->AddFreeDimensionOverrideByName("n_write",
+                                                          max_total_len_);
+        kv_row_sess_ = std::make_unique<Ort::Session>(
+            env_, SHERPA_ONNX_TO_ORT_PATH(kv_write_path), *sess_opts_kv_row_);
+      }
       gpu_load_ms_[2] = MsSince(&t);
 
       if (!CheckGpuDecodeModels()) {
@@ -603,9 +666,61 @@ class OfflineQwen3ASRModel::Impl {
                        GpuFilePath(kGpuPrefillModelPrefix, max_total_len_)
                            .c_str());
     }
+    if (gpu_batch_ > 1) {
+      SHERPA_ONNX_LOGE("qwen3-asr: decoding %d segments at once", gpu_batch_);
+    }
+  }
+
+  // decoder.batch-B<n>-L<max_total_len>.onnx
+  std::string GpuBatchPath(int32_t n) const {
+    return DirName(config_.qwen3_asr.decoder) + kGpuDecodeBatchPrefix +
+           std::to_string(n) + "-L" + std::to_string(max_total_len_) +
+           ".onnx";
+  }
+
+  // SHERPA_ONNX_QWEN3_BATCH=n, or 0 if not set.
+  static int32_t RequestedGpuBatch() {
+    const char *env = std::getenv("SHERPA_ONNX_QWEN3_BATCH");
+    return (env && *env) ? std::max(1, std::atoi(env)) : 0;
+  }
+
+  // Bytes of one row of the KV cache: key and value of every layer, each
+  // [max_total_len, kv_h, hd].
+  int64_t KvRowBytes() const {
+    const int64_t n =
+        max_total_len_ * past_key_shape_tpl_[2] * past_key_shape_tpl_[3];
+    return num_layers_ * n *
+           static_cast<int64_t>(ElemBytesFromTensorType(kv_in_type_) +
+                                ElemBytesFromTensorType(kv_in_type_v_));
+  }
+
+  // The largest batch size, at most `batch`, whose KV caches fit in the video
+  // memory left after loading the decode and prefill weights: two caches of n
+  // rows (used in turn) and one row for the prefill output. 1 if none fits.
+  int32_t FitGpuBatch(int32_t batch) const {
+    const int64_t avail = DirectMLAvailableMemoryMB();
+    const int64_t row_mb = KvRowBytes() >> 20;
+    int32_t ans = 1;
+    for (int32_t n : kGpuBatchSizes) {
+      if (n <= batch && FileExists(GpuBatchPath(n)) &&
+          (avail < 0 || (2 * n + 1) * row_mb + kGpuBatchMarginMB <= avail)) {
+        ans = n;
+        break;
+      }
+    }
+    SHERPA_ONNX_LOGE(
+        "qwen3-asr: %lld MB of video memory free, %lld MB per segment: "
+        "decoding %d segment(s) at once",
+        static_cast<long long>(avail), static_cast<long long>(2 * row_mb),
+        ans);
+    return ans;
   }
 
   void ResetGpuDecode() {
+    batch_state_.reset();
+    gpu_batch_ = 1;
+    kv_row_sess_.reset();
+    sess_opts_kv_row_.reset();
     dml_alloc_.reset();
     dml_mem_info_.reset();
     kv_write_sess_.reset();
@@ -774,13 +889,16 @@ class OfflineQwen3ASRModel::Impl {
   bool HasGpuPrefill() const { return use_gpu_prefill_; }
 
   // Two KV caches (used in turn) and the step's K/V buffers, on the GPU.
-  std::unique_ptr<GpuDecodeState> AllocGpuState() {
+  // With rows > 1 (batching) also the buffer the prefill writes one
+  // segment's cache into, before it is copied into its row.
+  std::unique_ptr<GpuDecodeState> AllocGpuState(int64_t rows = 1) {
     auto state = std::make_unique<GpuDecodeState>();
     const int64_t kv_h = past_key_shape_tpl_[2];
     const int64_t hd = past_key_shape_tpl_[3];
-    const std::vector<int64_t> cache_shape = {
-        1, static_cast<int64_t>(max_total_len_), kv_h, hd};
-    const std::vector<int64_t> step_shape = {1, 1, kv_h, hd};
+    const int64_t L = max_total_len_;
+    const std::vector<int64_t> cache_shape = {rows, L, kv_h, hd};
+    const std::vector<int64_t> step_shape = {rows, 1, kv_h, hd};
+    const std::vector<int64_t> row_shape = {1, L, kv_h, hd};
     OrtAllocator *gpu = *dml_alloc_;
     for (auto &kv : state->kv) {
       kv.reserve(2 * num_layers_);
@@ -791,14 +909,20 @@ class OfflineQwen3ASRModel::Impl {
       state->kv[0].push_back(AllocTensorByElemType(gpu, cache_shape, type));
       state->kv[1].push_back(AllocTensorByElemType(gpu, cache_shape, type));
       state->delta.push_back(AllocTensorByElemType(gpu, step_shape, type));
+      if (rows > 1) {
+        state->row.push_back(AllocTensorByElemType(gpu, row_shape, type));
+      }
     }
     state->cur = 0;
+    state->rows = static_cast<int32_t>(rows);
     return state;
   }
 
+  // Returns a new state whose kv[0] holds the prompt's cache; with row_out,
+  // writes the cache there instead and returns nullptr.
   std::unique_ptr<GpuDecodeState> PrefillGpu(
       const std::vector<int64_t> &token_ids, const Ort::Value &audio_features,
-      Ort::Value *logits) {
+      Ort::Value *logits, std::vector<Ort::Value> *row_out = nullptr) {
     const int64_t L = max_total_len_;
     const int64_t n = static_cast<int64_t>(token_ids.size());
     auto audio_info = audio_features.GetTensorTypeAndShapeInfo();
@@ -832,15 +956,21 @@ class OfflineQwen3ASRModel::Impl {
     Ort::Value n_t = Ort::Value::CreateTensor<int64_t>(
         cpu_mem_info_, n_tokens, 1, n_shape.data(), n_shape.size());
 
-    auto state = AllocGpuState();
+    std::unique_ptr<GpuDecodeState> state;
+    std::vector<Ort::Value> *out = row_out;
+    if (!out) {
+      state = AllocGpuState();
+      out = &state->kv[0];
+    }
     Ort::IoBinding binding(*prefill_sess_);
     binding.BindInput("input_ids", ids_t);
     binding.BindInput("audio_features", audio_t);
     binding.BindInput("n_tokens", n_t);
     binding.BindOutput(decoder_output_names_ptr_[0], cpu_mem_info_);
-    // The K/V of every position is a whole KV cache: write it into kv[0].
+    // The K/V of every position is a whole KV cache: write it into kv[0], or
+    // into *row_out.
     for (int32_t j = 0; j < 2 * num_layers_; ++j) {
-      binding.BindOutput(gpu_delta_names_[j].c_str(), state->kv[0][j]);
+      binding.BindOutput(gpu_delta_names_[j].c_str(), (*out)[j]);
     }
     prefill_sess_->Run(Ort::RunOptions{nullptr}, binding);
     auto outputs = binding.GetOutputValues();
@@ -852,6 +982,134 @@ class OfflineQwen3ASRModel::Impl {
     }
     *logits = std::move(outputs[0]);
     return state;
+  }
+
+  int32_t GpuBatchSize() const { return gpu_batch_; }
+
+  // Allocated once, at the first use: the KV caches of gpu_batch_ rows.
+  GpuDecodeState *GpuBatchState() {
+    if (!batch_state_) {
+      batch_state_ = AllocGpuState(gpu_batch_);
+    }
+    return batch_state_.get();
+  }
+
+  void PrefillGpuRow(GpuDecodeState *state, int32_t row,
+                     const std::vector<int64_t> &token_ids,
+                     const Ort::Value &audio_features, Ort::Value *logits) {
+    if (!kv_row_sess_ || row < 0 || row >= state->rows ||
+        state->row.empty()) {
+      SHERPA_ONNX_LOGE("PrefillGpuRow: invalid call (row %d)", row);
+      SHERPA_ONNX_EXIT(-1);
+    }
+    PrefillGpu(token_ids, audio_features, logits, &state->row);
+
+    // Copy every entry of the prefill output into the row: read the current
+    // cache, write the other one, then swap (like ForwardStepGpu()).
+    const int64_t L = max_total_len_;
+    std::vector<int64_t> idx(2 * static_cast<size_t>(L));
+    for (int64_t p = 0; p < L; ++p) {
+      idx[2 * p] = row;
+      idx[2 * p + 1] = p;
+    }
+    std::array<int64_t, 3> idx_shape = {1, L, 2};
+    Ort::Value idx_t = Ort::Value::CreateTensor<int64_t>(
+        cpu_mem_info_, idx.data(), idx.size(), idx_shape.data(),
+        idx_shape.size());
+    std::vector<Ort::Value> &src = state->kv[state->cur];
+    std::vector<Ort::Value> &dst = state->kv[1 - state->cur];
+    Ort::IoBinding write(*kv_row_sess_);
+    write.BindInput(kWriteIdxInput, idx_t);
+    for (int32_t j = 0; j < 2 * num_layers_; ++j) {
+      write.BindInput(gpu_cache_names_[j].c_str(), src[j]);
+      write.BindInput(gpu_delta_names_[j].c_str(), state->row[j]);
+      write.BindOutput(gpu_new_cache_names_[j].c_str(), dst[j]);
+    }
+    kv_row_sess_->Run(Ort::RunOptions{nullptr}, write);
+    write.SynchronizeOutputs();
+    state->cur = 1 - state->cur;
+  }
+
+  // One decode step of every row: ids[r] at position pos[r]. Rows not in use
+  // can be given any token at position 0 (only their own row changes).
+  Ort::Value ForwardStepGpuBatch(GpuDecodeState *state,
+                                 const std::vector<int64_t> &ids,
+                                 const std::vector<int64_t> &pos) {
+    const int64_t B = state->rows;
+    if (static_cast<int64_t>(ids.size()) != B ||
+        static_cast<int64_t>(pos.size()) != B) {
+      SHERPA_ONNX_LOGE("ForwardStepGpuBatch: expected %d rows",
+                       static_cast<int32_t>(B));
+      SHERPA_ONNX_EXIT(-1);
+    }
+    for (int64_t p : pos) {
+      if (p < 0 || p >= max_total_len_) {
+        SHERPA_ONNX_LOGE("ForwardStepGpuBatch: invalid position %d",
+                         static_cast<int32_t>(p));
+        SHERPA_ONNX_EXIT(-1);
+      }
+    }
+    std::vector<Ort::Value> &src = state->kv[state->cur];
+    std::vector<Ort::Value> &dst = state->kv[1 - state->cur];
+    auto t = Clock::now();
+
+    std::vector<int64_t> ids_v = ids;
+    std::vector<int64_t> pos_v = pos;
+    std::array<int64_t, 2> ids_shape = {B, 1};
+    std::array<int64_t, 1> pos_shape = {B};
+    Ort::Value ids_t = Ort::Value::CreateTensor<int64_t>(
+        cpu_mem_info_, ids_v.data(), ids_v.size(), ids_shape.data(),
+        ids_shape.size());
+    Ort::Value pos_t = Ort::Value::CreateTensor<int64_t>(
+        cpu_mem_info_, pos_v.data(), pos_v.size(), pos_shape.data(),
+        pos_shape.size());
+
+    Ort::IoBinding binding(*decode_sess_);
+    binding.BindInput(decoder_input_names_ptr_[0], ids_t);
+    binding.BindInput(decoder_input_names_ptr_[kDecoderCachePositionInputIndex],
+                      pos_t);
+    for (int32_t j = 0; j < 2 * num_layers_; ++j) {
+      binding.BindInput(gpu_cache_names_[j].c_str(), src[j]);
+    }
+    binding.BindOutput(decoder_output_names_ptr_[0], cpu_mem_info_);
+    for (int32_t j = 0; j < 2 * num_layers_; ++j) {
+      binding.BindOutput(gpu_delta_names_[j].c_str(), state->delta[j]);
+    }
+    if (time_steps_) state->phase_ms[0] += MsSince(&t);
+    decode_sess_->Run(Ort::RunOptions{nullptr}, binding);
+    if (time_steps_) state->phase_ms[1] += MsSince(&t);
+    auto outputs = binding.GetOutputValues();
+    if (outputs.empty()) {
+      SHERPA_ONNX_LOGE("ForwardStepGpuBatch: empty outputs");
+      SHERPA_ONNX_EXIT(-1);
+    }
+    Ort::Value logits = std::move(outputs[0]);
+    if (time_steps_) state->phase_ms[2] += MsSince(&t);
+
+    // Row r writes its new entries at pos[r].
+    std::vector<int64_t> idx(2 * static_cast<size_t>(B));
+    for (int64_t r = 0; r < B; ++r) {
+      idx[2 * r] = r;
+      idx[2 * r + 1] = pos[r];
+    }
+    std::array<int64_t, 3> idx_shape = {B, 1, 2};
+    Ort::Value idx_t = Ort::Value::CreateTensor<int64_t>(
+        cpu_mem_info_, idx.data(), idx.size(), idx_shape.data(),
+        idx_shape.size());
+    Ort::IoBinding write(*kv_write_sess_);
+    write.BindInput(kWriteIdxInput, idx_t);
+    for (int32_t j = 0; j < 2 * num_layers_; ++j) {
+      write.BindInput(gpu_cache_names_[j].c_str(), src[j]);
+      write.BindInput(gpu_delta_names_[j].c_str(), state->delta[j]);
+      write.BindOutput(gpu_new_cache_names_[j].c_str(), dst[j]);
+    }
+    kv_write_sess_->Run(Ort::RunOptions{nullptr}, write);
+    if (time_steps_) state->phase_ms[3] += MsSince(&t);
+    // See ForwardStepGpu().
+    write.SynchronizeOutputs();
+    if (time_steps_) state->phase_ms[4] += MsSince(&t);
+    state->cur = 1 - state->cur;
+    return logits;
   }
 
   std::unique_ptr<GpuDecodeState> BeginGpuDecode(
@@ -1477,6 +1735,14 @@ class OfflineQwen3ASRModel::Impl {
   std::vector<std::string> gpu_cache_names_;
   std::vector<std::string> gpu_delta_names_;
   std::vector<std::string> gpu_new_cache_names_;
+  // Batching (decoder.batch-B<n>): n rows per decode step; kv_write.onnx
+  // once more, sized to copy a prefilled cache into one row. Declared last,
+  // so batch_state_ (tensors of dml_alloc_) is destroyed first.
+  int32_t gpu_batch_ = 1;
+  bool force_gpu_batch1_ = false;
+  std::unique_ptr<Ort::SessionOptions> sess_opts_kv_row_;
+  std::unique_ptr<Ort::Session> kv_row_sess_;
+  std::unique_ptr<GpuDecodeState> batch_state_;
 };
 
 OfflineQwen3ASRModel::OfflineQwen3ASRModel(const OfflineModelConfig &config)
@@ -1530,6 +1796,27 @@ bool OfflineQwen3ASRModel::HasGpuDecode() const {
 
 bool OfflineQwen3ASRModel::HasGpuPrefill() const {
   return impl_->HasGpuPrefill();
+}
+
+int32_t OfflineQwen3ASRModel::GpuBatchSize() const {
+  return impl_->GpuBatchSize();
+}
+
+OfflineQwen3ASRModel::GpuDecodeState *OfflineQwen3ASRModel::GpuBatchState() {
+  return impl_->GpuBatchState();
+}
+
+void OfflineQwen3ASRModel::PrefillGpuRow(GpuDecodeState *state, int32_t row,
+                                         const std::vector<int64_t> &token_ids,
+                                         const Ort::Value &audio_features,
+                                         Ort::Value *logits) {
+  impl_->PrefillGpuRow(state, row, token_ids, audio_features, logits);
+}
+
+Ort::Value OfflineQwen3ASRModel::ForwardStepGpuBatch(
+    GpuDecodeState *state, const std::vector<int64_t> &ids,
+    const std::vector<int64_t> &pos) {
+  return impl_->ForwardStepGpuBatch(state, ids, pos);
 }
 
 std::unique_ptr<OfflineQwen3ASRModel::GpuDecodeState>

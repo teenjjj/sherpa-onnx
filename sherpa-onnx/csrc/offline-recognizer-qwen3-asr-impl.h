@@ -61,11 +61,40 @@ class OfflineRecognizerQwen3ASRImpl : public OfflineRecognizerImpl {
                                             float temperature, float top_p,
                                             int64_t avoid_id = -1) const;
 
+  // What decoding one segment needs, built by BuildPrompt().
+  struct Qwen3Prompt {
+    std::vector<int64_t> source_ids;
+    Ort::Value audio_features{nullptr};  // trimmed, on the CPU
+    int32_t context_len = 0;
+    int32_t max_seq_len = 0;
+    int32_t max_new_tokens = 0;
+    float temperature = 0;
+    float top_p = 1;
+  };
+
+  // Features, conv frontend and encoder of one stream. Returns false (and
+  // sets the stream's result) if there is nothing to decode.
+  bool ComputeAudioFeatures(OfflineStream *stream, Ort::Value *audio_features,
+                            int32_t *audio_token_len) const;
+
+  // The prompt for the decoder. Returns false if the result is empty
+  // (silence, no room for the audio in max_total_len, ...).
+  bool BuildPrompt(Ort::Value audio_features, int32_t audio_token_len,
+                   OfflineStream *stream, Qwen3Prompt *prompt) const;
+
   OfflineRecognitionResult GenerateText(Ort::Value audio_features,
                                         int32_t audio_token_len,
                                         OfflineStream *stream) const;
 
+  // Text and tokens of the generated ids (drops a leading
+  // "language ...<asr_text>").
+  OfflineRecognitionResult MakeResult(
+      const std::vector<int64_t> &generated_ids) const;
+
   void Decode(OfflineStream *stream) const;
+
+  // DirectML with decoder.batch-B<n>: n segments per decode step.
+  void DecodeBatchGpu(OfflineStream **ss, int32_t n) const;
 
   OfflineRecognizerConfig config_;
   std::unique_ptr<OfflineQwen3ASRModel> model_;
@@ -80,6 +109,8 @@ class OfflineRecognizerQwen3ASRImpl : public OfflineRecognizerImpl {
   // sherpa-onnx-offline-parallel.cc), so draws from rng_ must be serialized to
   // avoid a data race.
   mutable std::mutex rng_mutex_;
+  // The GPU batch state (KV caches) is shared: one DecodeBatchGpu() at a time.
+  mutable std::mutex gpu_batch_mutex_;
 };
 
 }  // namespace sherpa_onnx

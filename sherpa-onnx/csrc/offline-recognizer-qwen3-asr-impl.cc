@@ -773,12 +773,10 @@ int64_t OfflineRecognizerQwen3ASRImpl::SampleTokenWithTemperatureAndTopP(
   return vocab_size - 1;
 }
 
-OfflineRecognitionResult OfflineRecognizerQwen3ASRImpl::GenerateText(
-    Ort::Value audio_features, int32_t audio_token_len,
-    OfflineStream *stream) const {
-  OfflineRecognitionResult result;
-  auto memory_info =
-      Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
+bool OfflineRecognizerQwen3ASRImpl::BuildPrompt(Ort::Value audio_features,
+                                                int32_t audio_token_len,
+                                                OfflineStream *stream,
+                                                Qwen3Prompt *prompt) const {
   const auto &qwen3_config = config_.model_config.qwen3_asr;
 
   int32_t max_new_tokens =
@@ -821,8 +819,7 @@ OfflineRecognitionResult OfflineRecognizerQwen3ASRImpl::GenerateText(
   }
 
   if (audio_token_len <= 0) {
-    result.text = "";
-    return result;
+    return false;
   }
 
   // Optional per-stream hotwords via SetOption("hotwords", comma-separated
@@ -843,15 +840,9 @@ OfflineRecognitionResult OfflineRecognizerQwen3ASRImpl::GenerateText(
 
   int32_t context_len = static_cast<int32_t>(source_ids.size());
   if (context_len == 0) {
-    result.text = "";
-    return result;
+    return false;
   }
 
-  // With the GPU prefill the KV cache never exists on the CPU.
-  std::vector<std::pair<Ort::Value, Ort::Value>> cache_kv;
-  if (!model_->HasGpuPrefill()) {
-    cache_kv = model_->CreateEmptyKVCache(1);
-  }
   const int32_t model_max_len = model_->GetMaxTotalLen();
   int32_t max_seq_len = model_max_len;
   const int32_t max_total_len_opt =
@@ -887,8 +878,7 @@ OfflineRecognitionResult OfflineRecognizerQwen3ASRImpl::GenerateText(
   if (context_len > max_seq_len) {
     const int32_t one_audio_len = static_cast<int32_t>(audio_pad_ids_.size());
     if (one_audio_len <= 0) {
-      result.text = "";
-      return result;
+      return false;
     }
 
     int32_t after_len =
@@ -904,8 +894,7 @@ OfflineRecognitionResult OfflineRecognizerQwen3ASRImpl::GenerateText(
           "max_total_len=%d",
           before_len, after_len, max_seq_len);
       Qwen3LogMaxTotalLenSuggestions(max_seq_len, model_max_len);
-      result.text = "";
-      return result;
+      return false;
     }
 
     if (keep_audio == 0) {
@@ -914,8 +903,7 @@ OfflineRecognitionResult OfflineRecognizerQwen3ASRImpl::GenerateText(
           "(before=%d after=%d)",
           max_seq_len, before_len, after_len);
       Qwen3LogMaxTotalLenSuggestions(max_seq_len, model_max_len);
-      result.text = "";
-      return result;
+      return false;
     }
 
     if (keep_audio < fake_audio_token_len) {
@@ -951,6 +939,41 @@ OfflineRecognitionResult OfflineRecognizerQwen3ASRImpl::GenerateText(
     }
   }
 
+  prompt->source_ids = std::move(source_ids);
+  prompt->audio_features = std::move(trimmed_audio_features);
+  prompt->context_len = context_len;
+  prompt->max_seq_len = max_seq_len;
+  prompt->max_new_tokens = max_new_tokens;
+  prompt->temperature = temperature;
+  prompt->top_p = top_p;
+  return true;
+}
+
+OfflineRecognitionResult OfflineRecognizerQwen3ASRImpl::GenerateText(
+    Ort::Value audio_features, int32_t audio_token_len,
+    OfflineStream *stream) const {
+  OfflineRecognitionResult result;
+  Qwen3Prompt prompt;
+  if (!BuildPrompt(std::move(audio_features), audio_token_len, stream,
+                   &prompt)) {
+    result.text = "";
+    return result;
+  }
+  auto memory_info =
+      Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
+  const std::vector<int64_t> &source_ids = prompt.source_ids;
+  Ort::Value &trimmed_audio_features = prompt.audio_features;
+  const int32_t context_len = prompt.context_len;
+  const int32_t max_seq_len = prompt.max_seq_len;
+  const int32_t max_new_tokens = prompt.max_new_tokens;
+  const float temperature = prompt.temperature;
+  const float top_p = prompt.top_p;
+
+  // With the GPU prefill the KV cache never exists on the CPU.
+  std::vector<std::pair<Ort::Value, Ort::Value>> cache_kv;
+  if (!model_->HasGpuPrefill()) {
+    cache_kv = model_->CreateEmptyKVCache(1);
+  }
   std::vector<int64_t> input_ids = source_ids;
   std::array<int64_t, 2> ids_shape{1, context_len};
   Ort::Value input_ids_tensor =
@@ -1176,6 +1199,12 @@ OfflineRecognitionResult OfflineRecognizerQwen3ASRImpl::GenerateText(
     }
   }
 
+  return MakeResult(generated_ids);
+}
+
+OfflineRecognitionResult OfflineRecognizerQwen3ASRImpl::MakeResult(
+    const std::vector<int64_t> &generated_ids) const {
+  OfflineRecognitionResult result;
   std::vector<int64_t> cleaned_ids = generated_ids;
   if (!generated_ids.empty()) {
     const size_t prefix_window = std::min<size_t>(16, generated_ids.size());
@@ -1222,12 +1251,223 @@ OfflineRecognitionResult OfflineRecognizerQwen3ASRImpl::GenerateText(
 
 void OfflineRecognizerQwen3ASRImpl::DecodeStreams(OfflineStream **ss,
                                                   int32_t n) const {
+  if (model_->GpuBatchSize() > 1) {
+    DecodeBatchGpu(ss, n);
+    return;
+  }
   for (int32_t i = 0; i != n; ++i) {
     Decode(ss[i]);
   }
 }
 
-void OfflineRecognizerQwen3ASRImpl::Decode(OfflineStream *stream) const {
+namespace {
+
+// Streams handled together by DecodeBatchGpu(): their audio features are kept
+// until decoded (about 1.6 MB per 30 s segment), and they are sorted by
+// length within this many.
+constexpr int32_t kQwen3BatchChunk = 64;
+
+// Logits of row `row` (its last time step), or nullptr.
+const void *LogitsRow(const Ort::Value &logits, int64_t row, int32_t *vocab,
+                      bool *is_fp16) {
+  auto info = logits.GetTensorTypeAndShapeInfo();
+  auto shape = info.GetShape();
+  auto type = static_cast<ONNXTensorElementDataType>(info.GetElementType());
+  if (shape.size() != 3 || row < 0 || row >= shape[0] || shape[1] <= 0 ||
+      shape[2] <= 0 || !IsFloatOrHalfBitsTensorType(type)) {
+    return nullptr;
+  }
+  *vocab = static_cast<int32_t>(shape[2]);
+  *is_fp16 = type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  const size_t offset = static_cast<size_t>((row + 1) * shape[1] - 1) *
+                        static_cast<size_t>(shape[2]);
+  if (*is_fp16) {
+    return logits.GetTensorData<uint16_t>() + offset;
+  }
+  return logits.GetTensorData<float>() + offset;
+}
+
+}  // namespace
+
+// Like Decode() for each stream, with every decode step running
+// GpuBatchSize() segments at once on the GPU. Segments are decoded in groups:
+// longest prompts first, so a group's segments finish at about the same step.
+// Each row follows the same rules as GenerateText(): the first token is never
+// EOS if anything else is possible, at most max_new_tokens tokens and
+// max_total_len positions, and a repetition loop is cut off.
+void OfflineRecognizerQwen3ASRImpl::DecodeBatchGpu(OfflineStream **ss,
+                                                   int32_t n) const {
+  std::lock_guard<std::mutex> lock(gpu_batch_mutex_);
+  const int32_t B = model_->GpuBatchSize();
+  OfflineQwen3ASRModel::GpuDecodeState *state = model_->GpuBatchState();
+  const int64_t eos_id = tokenizer_->GetEosTokenId();
+  const char *timing_env = std::getenv("SHERPA_ONNX_QWEN3_TIMING");
+  const bool log_timing = timing_env && std::string(timing_env) == "1";
+  using Ms = std::chrono::duration<double, std::milli>;
+
+  auto set_empty = [this](OfflineStream *s) {
+    OfflineRecognitionResult r;
+    r.text = ApplyHomophoneReplacer(std::string());
+    s->SetResult(r);
+  };
+
+  struct Item {
+    OfflineStream *stream = nullptr;
+    Qwen3Prompt prompt;
+  };
+  struct Row {
+    bool active = false;
+    int64_t last = 0;
+    int32_t cur_len = 0;
+    int32_t step = 0;
+    std::vector<int64_t> ids;
+  };
+
+  for (int32_t begin = 0; begin < n; begin += kQwen3BatchChunk) {
+    const int32_t end = std::min(n, begin + kQwen3BatchChunk);
+    std::vector<Item> items;
+    items.reserve(end - begin);
+    for (int32_t i = begin; i != end; ++i) {
+      Ort::Value audio_features{nullptr};
+      int32_t valid_frames = 0;
+      if (!ComputeAudioFeatures(ss[i], &audio_features, &valid_frames)) {
+        continue;  // result already set
+      }
+      Item item;
+      item.stream = ss[i];
+      if (!BuildPrompt(std::move(audio_features), valid_frames, ss[i],
+                       &item.prompt)) {
+        set_empty(ss[i]);
+        continue;
+      }
+      items.push_back(std::move(item));
+    }
+    std::stable_sort(items.begin(), items.end(),
+                     [](const Item &a, const Item &b) {
+                       return a.prompt.context_len > b.prompt.context_len;
+                     });
+
+    for (size_t g = 0; g < items.size(); g += B) {
+      const int32_t m =
+          static_cast<int32_t>(std::min<size_t>(B, items.size() - g));
+      const auto t_prefill = std::chrono::steady_clock::now();
+      std::vector<Row> rows(B);
+      for (int32_t r = 0; r != m; ++r) {
+        const Qwen3Prompt &p = items[g + r].prompt;
+        Ort::Value logits{nullptr};
+        model_->PrefillGpuRow(state, r, p.source_ids, p.audio_features,
+                              &logits);
+        int32_t vocab = 0;
+        bool is_fp16 = false;
+        const void *row = LogitsRow(logits, 0, &vocab, &is_fp16);
+        if (!row) {
+          continue;
+        }
+        int64_t first = SampleTokenWithTemperatureAndTopP(
+            row, is_fp16, vocab, p.temperature, p.top_p);
+        if (first == eos_id) {
+          first = SampleTokenWithTemperatureAndTopP(
+              row, is_fp16, vocab, p.temperature, p.top_p, eos_id);
+        }
+        if (first == eos_id) {
+          continue;  // nothing to say
+        }
+        rows[r].active = true;
+        rows[r].last = first;
+        rows[r].cur_len = p.context_len;
+        rows[r].step = 1;
+        rows[r].ids.reserve(static_cast<size_t>(p.max_new_tokens));
+        rows[r].ids.push_back(first);
+      }
+
+      const auto t_decode = std::chrono::steady_clock::now();
+      int32_t num_steps = 0;
+      std::vector<int64_t> ids(B, eos_id);
+      std::vector<int64_t> pos(B, 0);
+      while (true) {
+        bool any = false;
+        for (int32_t r = 0; r != m; ++r) {
+          Row &row = rows[r];
+          if (!row.active) {
+            continue;
+          }
+          const Qwen3Prompt &p = items[g + r].prompt;
+          if (row.step >= p.max_new_tokens || row.cur_len >= p.max_seq_len) {
+            row.active = false;
+            continue;
+          }
+          if (row.step + 1 == p.max_new_tokens) {
+            SHERPA_ONNX_LOGE(
+                "Result is truncated. max_new_tokens %d is too small for "
+                "this audio input. Please either use a shorter audio or use a "
+                "larger max_new_tokens",
+                p.max_new_tokens);
+          }
+          any = true;
+        }
+        if (!any) {
+          break;
+        }
+        for (int32_t r = 0; r != B; ++r) {
+          const bool on = r < m && rows[r].active;
+          ids[r] = on ? rows[r].last : eos_id;
+          pos[r] = on ? rows[r].cur_len : 0;
+        }
+        Ort::Value logits = model_->ForwardStepGpuBatch(state, ids, pos);
+        ++num_steps;
+        for (int32_t r = 0; r != m; ++r) {
+          Row &row = rows[r];
+          if (!row.active) {
+            continue;
+          }
+          const Qwen3Prompt &p = items[g + r].prompt;
+          ++row.step;
+          int32_t vocab = 0;
+          bool is_fp16 = false;
+          const void *lr = LogitsRow(logits, r, &vocab, &is_fp16);
+          const int64_t next =
+              lr ? SampleTokenWithTemperatureAndTopP(lr, is_fp16, vocab,
+                                                     p.temperature, p.top_p)
+                 : eos_id;
+          if (next == eos_id) {
+            row.active = false;
+            continue;
+          }
+          row.ids.push_back(next);
+          row.last = next;
+          ++row.cur_len;
+          if (IsDegenerateRepetition(row.ids)) {
+            // See GenerateText().
+            SHERPA_ONNX_LOGE(
+                "qwen3-asr: decode collapsed into a repetition loop after %d "
+                "tokens; truncating the repetition",
+                static_cast<int32_t>(row.ids.size()));
+            TrimDegenerateTail(&row.ids);
+            row.active = false;
+          }
+        }
+      }
+
+      for (int32_t r = 0; r != m; ++r) {
+        OfflineRecognitionResult res = MakeResult(rows[r].ids);
+        res.text = ApplyHomophoneReplacer(std::move(res.text));
+        items[g + r].stream->SetResult(res);
+      }
+      if (log_timing) {
+        const auto t_end = std::chrono::steady_clock::now();
+        SHERPA_ONNX_LOGE(
+            "qwen3-asr batch timing: %d of %d rows, prefill %.1f ms, %d decode "
+            "steps, %.1f ms/step (batch)",
+            m, B, Ms(t_decode - t_prefill).count(), num_steps,
+            num_steps > 0 ? Ms(t_end - t_decode).count() / num_steps : 0.0);
+      }
+    }
+  }
+}
+
+bool OfflineRecognizerQwen3ASRImpl::ComputeAudioFeatures(
+    OfflineStream *stream, Ort::Value *audio_features_out,
+    int32_t *audio_token_len) const {
   auto memory_info =
       Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
 
@@ -1249,7 +1489,7 @@ void OfflineRecognizerQwen3ASRImpl::Decode(OfflineStream *stream) const {
     OfflineRecognitionResult r;
     r.text = "";
     stream->SetResult(r);
-    return;
+    return false;
   }
 
   int32_t num_frames =
@@ -1259,13 +1499,13 @@ void OfflineRecognizerQwen3ASRImpl::Decode(OfflineStream *stream) const {
     OfflineRecognitionResult r;
     r.text = "";
     stream->SetResult(r);
-    return;
+    return false;
   }
   if (num_frames < 2) {
     OfflineRecognitionResult r;
     r.text = "";
     stream->SetResult(r);
-    return;
+    return false;
   }
 
   NormalizeWhisperFeatures(f.data(), num_frames, kQwen3MelDim);
@@ -1294,7 +1534,7 @@ void OfflineRecognizerQwen3ASRImpl::Decode(OfflineStream *stream) const {
     OfflineRecognitionResult r;
     r.text = "";
     stream->SetResult(r);
-    return;
+    return false;
   }
 
   int32_t conv_num_frames = static_cast<int32_t>(conv_shape[1]);
@@ -1326,6 +1566,30 @@ void OfflineRecognizerQwen3ASRImpl::Decode(OfflineStream *stream) const {
         "qwen3-asr: feat_frames=%d conv_frames=%d expected_audio_tokens=%d "
         "valid_audio_tokens=%d",
         feat_frames, conv_num_frames, expected_audio_token_len, valid_frames);
+  }
+
+  *audio_features_out = std::move(audio_features);
+  *audio_token_len = valid_frames;
+  return true;
+}
+
+void OfflineRecognizerQwen3ASRImpl::Decode(OfflineStream *stream) const {
+  if (model_->GpuBatchSize() > 1) {
+    // The GPU decode model then takes GpuBatchSize() segments per step.
+    OfflineStream *one[1] = {stream};
+    DecodeBatchGpu(one, 1);
+    return;
+  }
+
+  // SHERPA_ONNX_QWEN3_TIMING=1 also logs the time of the whole segment.
+  const char *timing_env = std::getenv("SHERPA_ONNX_QWEN3_TIMING");
+  const bool log_timing = timing_env && std::string(timing_env) == "1";
+  const auto t_start = std::chrono::steady_clock::now();
+
+  Ort::Value audio_features{nullptr};
+  int32_t valid_frames = 0;
+  if (!ComputeAudioFeatures(stream, &audio_features, &valid_frames)) {
+    return;
   }
 
   OfflineRecognitionResult r =
