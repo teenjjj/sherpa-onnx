@@ -7,8 +7,16 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL Windows)
   message(FATAL_ERROR "This file is for Windows only. Given: ${CMAKE_SYSTEM_NAME}")
 endif()
 
-if(NOT (CMAKE_VS_PLATFORM_NAME STREQUAL X64 OR CMAKE_VS_PLATFORM_NAME STREQUAL x64))
-  message(FATAL_ERROR "This file is for Windows x64 only. Given: ${CMAKE_VS_PLATFORM_NAME}")
+# Despite the file name, also used for Windows on ARM (the onnxruntime and
+# DirectML NuGet packages have arm64 binaries too).
+if(CMAKE_VS_PLATFORM_NAME STREQUAL X64 OR CMAKE_VS_PLATFORM_NAME STREQUAL x64)
+  set(onnxruntime_arch_dir win-x64)
+  set(directml_arch_dir x64-win)
+elseif(CMAKE_VS_PLATFORM_NAME STREQUAL ARM64 OR CMAKE_VS_PLATFORM_NAME STREQUAL arm64)
+  set(onnxruntime_arch_dir win-arm64)
+  set(directml_arch_dir arm64-win)
+else()
+  message(FATAL_ERROR "This file is for Windows x64 or arm64 only. Given: ${CMAKE_VS_PLATFORM_NAME}")
 endif()
 
 if(NOT BUILD_SHARED_LIBS)
@@ -60,7 +68,7 @@ else()
 
     find_library(location_onnxruntime onnxruntime
       PATHS
-      "${onnxruntime_SOURCE_DIR}/runtimes/win-x64/native"
+      "${onnxruntime_SOURCE_DIR}/runtimes/${onnxruntime_arch_dir}/native"
       NO_CMAKE_SYSTEM_PATH
     )
 
@@ -75,15 +83,15 @@ else()
 
     set_property(TARGET onnxruntime
       PROPERTY
-        IMPORTED_IMPLIB "${onnxruntime_SOURCE_DIR}/runtimes/win-x64/native/onnxruntime.lib"
+        IMPORTED_IMPLIB "${onnxruntime_SOURCE_DIR}/runtimes/${onnxruntime_arch_dir}/native/onnxruntime.lib"
     )
 
-    file(COPY ${onnxruntime_SOURCE_DIR}/runtimes/win-x64/native/onnxruntime.dll
+    file(COPY ${onnxruntime_SOURCE_DIR}/runtimes/${onnxruntime_arch_dir}/native/onnxruntime.dll
       DESTINATION
         ${CMAKE_BINARY_DIR}/bin/${CMAKE_BUILD_TYPE}
     )
 
-    file(GLOB onnxruntime_lib_files "${onnxruntime_SOURCE_DIR}/runtimes/win-x64/native/onnxruntime.*")
+    file(GLOB onnxruntime_lib_files "${onnxruntime_SOURCE_DIR}/runtimes/${onnxruntime_arch_dir}/native/onnxruntime.*")
 
     message(STATUS "onnxruntime lib files: ${onnxruntime_lib_files}")
 
@@ -133,7 +141,7 @@ message(STATUS "DirectML is downloaded to ${directml_SOURCE_DIR}")
 
 find_library(location_directml DirectML
   PATHS
-  "${directml_SOURCE_DIR}/bin/x64-win"
+  "${directml_SOURCE_DIR}/bin/${directml_arch_dir}"
   NO_CMAKE_SYSTEM_PATH
 )
 
@@ -143,20 +151,20 @@ add_library(directml SHARED IMPORTED)
 
 set_target_properties(directml PROPERTIES
   IMPORTED_LOCATION ${location_directml}
-  INTERFACE_INCLUDE_DIRECTORIES "${directml_SOURCE_DIR}/bin/x64-win"
+  INTERFACE_INCLUDE_DIRECTORIES "${directml_SOURCE_DIR}/bin/${directml_arch_dir}"
 )
 
 set_property(TARGET directml
   PROPERTY
-    IMPORTED_IMPLIB "${directml_SOURCE_DIR}/bin/x64-win/DirectML.lib"
+    IMPORTED_IMPLIB "${directml_SOURCE_DIR}/bin/${directml_arch_dir}/DirectML.lib"
 )
 
-file(COPY ${directml_SOURCE_DIR}/bin/x64-win/DirectML.dll
+file(COPY ${directml_SOURCE_DIR}/bin/${directml_arch_dir}/DirectML.dll
   DESTINATION
     ${CMAKE_BINARY_DIR}/bin/${CMAKE_BUILD_TYPE}
 )
 
-file(GLOB directml_lib_files "${directml_SOURCE_DIR}/bin/x64-win/DirectML.*")
+file(GLOB directml_lib_files "${directml_SOURCE_DIR}/bin/${directml_arch_dir}/DirectML.*")
 
 message(STATUS "DirectML lib files: ${directml_lib_files}")
 
