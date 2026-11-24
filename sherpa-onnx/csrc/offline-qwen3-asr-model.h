@@ -138,8 +138,8 @@ class OfflineQwen3ASRModel {
 
   /** Prefill on the GPU, instead of ForwardLLM() + BeginGpuDecode().
    *
-   * The prompt is padded to max_total_len tokens; the K/V output is written
-   * straight into the KV cache of the returned state.
+   * The prompt is padded to GpuPrefillLen() tokens; the K/V output becomes
+   * the KV cache of the returned state.
    *
    * @param token_ids  The prompt, at most max_total_len tokens.
    * @param audio_features  Encoder output of shape (1, A, hidden_size),
@@ -171,6 +171,12 @@ class OfflineQwen3ASRModel {
    * one-segment calls above cannot be used.
    */
   int32_t GpuBatchSize() const;
+
+  /** The length the GPU prefill pads a prompt of `num_tokens` tokens to:
+   * max_total_len, or less if the model directory has a shorter prefill
+   * (decoder.prefill-L<n>.onnx, see offline-qwen3-asr-model.cc).
+   */
+  int32_t GpuPrefillLen(int32_t num_tokens) const;
 
   /** The KV caches of GpuBatchSize() rows, kept by the model. */
   GpuDecodeState *GpuBatchState();

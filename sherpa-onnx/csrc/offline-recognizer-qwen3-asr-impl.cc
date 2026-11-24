@@ -1178,9 +1178,12 @@ OfflineRecognitionResult OfflineRecognizerQwen3ASRImpl::GenerateText(
     const double prefill_ms = Ms(t_decode - t_prefill).count();
     const double decode_ms = Ms(t_end - t_decode).count();
     SHERPA_ONNX_LOGE(
-        "qwen3-asr timing: prompt %d tokens, prefill %.1f ms, %d decode "
-        "steps, %.1f ms/step (%s)",
-        context_len, prefill_ms, num_steps,
+        "qwen3-asr timing: prompt %d tokens (padded to %d), prefill %.1f ms, "
+        "%d decode steps, %.1f ms/step (%s)",
+        context_len,
+        model_->HasGpuPrefill() ? model_->GpuPrefillLen(context_len)
+                                : context_len,
+        prefill_ms, num_steps,
         num_steps > 0 ? decode_ms / num_steps : 0.0,
         gpu_state ? "gpu kv cache" : "cpu kv cache");
     if (gpu_state && num_steps > 0) {
@@ -1352,8 +1355,12 @@ void OfflineRecognizerQwen3ASRImpl::DecodeBatchGpu(OfflineStream **ss,
           static_cast<int32_t>(std::min<size_t>(B, items.size() - g));
       const auto t_prefill = std::chrono::steady_clock::now();
       std::vector<Row> rows(B);
+      int32_t num_short = 0;  // rows prefilled with the shorter prefill
       for (int32_t r = 0; r != m; ++r) {
         const Qwen3Prompt &p = items[g + r].prompt;
+        if (model_->GpuPrefillLen(p.context_len) < model_->GetMaxTotalLen()) {
+          ++num_short;
+        }
         Ort::Value logits{nullptr};
         model_->PrefillGpuRow(state, r, p.source_ids, p.audio_features,
                               &logits);
@@ -1456,9 +1463,10 @@ void OfflineRecognizerQwen3ASRImpl::DecodeBatchGpu(OfflineStream **ss,
       if (log_timing) {
         const auto t_end = std::chrono::steady_clock::now();
         SHERPA_ONNX_LOGE(
-            "qwen3-asr batch timing: %d of %d rows, prefill %.1f ms, %d decode "
-            "steps, %.1f ms/step (batch)",
-            m, B, Ms(t_decode - t_prefill).count(), num_steps,
+            "qwen3-asr batch timing: %d of %d rows, prefill %.1f ms (%d padded "
+            "to %d), %d decode steps, %.1f ms/step (batch)",
+            m, B, Ms(t_decode - t_prefill).count(), num_short,
+            model_->GpuPrefillLen(1), num_steps,
             num_steps > 0 ? Ms(t_end - t_decode).count() / num_steps : 0.0);
       }
     }
