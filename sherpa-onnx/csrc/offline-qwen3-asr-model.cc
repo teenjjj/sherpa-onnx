@@ -577,21 +577,24 @@ class OfflineQwen3ASRModel::Impl {
       }
 
       if (batch_model && FileExists(prefill_path)) {
-        sess_opts_prefill_ =
-            std::make_unique<Ort::SessionOptions>(GetSessionOptions(config_));
-        prefill_sess_ = std::make_unique<Ort::Session>(
-            env_, SHERPA_ONNX_TO_ORT_PATH(prefill_path), *sess_opts_prefill_);
-        if (!CheckGpuPrefillModel(prefill_sess_.get(), max_total_len_,
-                                  &prefill_hidden_)) {
-          prefill_sess_.reset();
-          sess_opts_prefill_.reset();
+        // With the shorter prefill, the prefill of max_total_len is loaded
+        // only when a prompt needs it (segments cut by a VAD never do), so
+        // its weights stay off the GPU until then. They take as much video
+        // memory as the shorter prefill's: FitGpuBatch() keeps that free.
+        const int64_t before = DirectMLAvailableMemoryMB();
+        if (LoadShortPrefill()) {
+          const int64_t after = DirectMLAvailableMemoryMB();
+          if (before >= 0 && after >= 0 && before > after) {
+            long_prefill_mb_ = before - after;
+          }
         } else {
-          LoadShortPrefill();
+          LoadLongPrefill();
         }
       }
       gpu_load_ms_[1] = MsSince(&t);
+      const bool has_prefill = prefill_sess_ || short_len_ > 0;
 
-      if (batch > 1 && !prefill_sess_) {
+      if (batch > 1 && !has_prefill) {
         // Each segment gets into its row through the GPU prefill.
         SHERPA_ONNX_LOGE("qwen3-asr: no GPU prefill, decoding one segment at "
                          "a time");
@@ -620,7 +623,7 @@ class OfflineQwen3ASRModel::Impl {
           std::make_unique<Ort::SessionOptions>(GetSessionOptions(config_));
       sess_opts_kv_write_->AddFreeDimensionOverrideByName("cache_len",
                                                           max_total_len_);
-      if (prefill_sess_) {
+      if (has_prefill) {
         // kv_write.onnx then only writes one entry of each row per step: fix
         // every dimension, or DirectML redoes its shape work on every run
         // (about 7 ms per step).
@@ -688,14 +691,16 @@ class OfflineQwen3ASRModel::Impl {
     }
 
     use_gpu_decode_ = true;
-    use_gpu_prefill_ = prefill_sess_ != nullptr;
+    use_gpu_prefill_ = prefill_sess_ || short_len_ > 0;
     SHERPA_ONNX_LOGE("qwen3-asr: DirectML decoding keeps the KV cache on the "
                      "GPU (%s + %s)",
                      decode_path.c_str(), kKvWriteModel);
     if (use_gpu_prefill_) {
-      SHERPA_ONNX_LOGE("qwen3-asr: the prefill also runs on the GPU (%s)",
+      SHERPA_ONNX_LOGE("qwen3-asr: the prefill also runs on the GPU (%s%s)",
                        GpuFilePath(kGpuPrefillModelPrefix, max_total_len_)
-                           .c_str());
+                           .c_str(),
+                       prefill_sess_ ? "" : ", loaded for the first longer "
+                                            "prompt");
     }
     if (short_len_ > 0) {
       SHERPA_ONNX_LOGE("qwen3-asr: prompts of up to %d tokens use %s",
@@ -707,30 +712,50 @@ class OfflineQwen3ASRModel::Impl {
     }
   }
 
-  // decoder.prefill-L<kGpuShortPrefillLen>.onnx, if it is there and matches
-  // the prefill of max_total_len. Called once prefill_sess_ is checked.
-  void LoadShortPrefill() {
+  // decoder.prefill-L<kGpuShortPrefillLen>.onnx, if it is there and usable.
+  // Sets prefill_hidden_. Returns false if it is not used.
+  bool LoadShortPrefill() {
     const int32_t n = kGpuShortPrefillLen;
     const std::string path = GpuFilePath(kGpuPrefillModelPrefix, n);
     if (n >= max_total_len_ || !FileExists(path)) {
-      return;
+      return false;
     }
     sess_opts_prefill_short_ =
         std::make_unique<Ort::SessionOptions>(GetSessionOptions(config_));
     prefill_short_sess_ = std::make_unique<Ort::Session>(
         env_, SHERPA_ONNX_TO_ORT_PATH(path), *sess_opts_prefill_short_);
-    int64_t hidden = 0;
-    if (!CheckGpuPrefillModel(prefill_short_sess_.get(), n, &hidden) ||
-        hidden != prefill_hidden_) {
-      SHERPA_ONNX_LOGE("qwen3-asr: %s does not match %s, not using it",
-                       path.c_str(),
-                       GpuFilePath(kGpuPrefillModelPrefix, max_total_len_)
-                           .c_str());
+    if (!CheckGpuPrefillModel(prefill_short_sess_.get(), n,
+                              &prefill_hidden_)) {
+      SHERPA_ONNX_LOGE("qwen3-asr: not using %s", path.c_str());
       prefill_short_sess_.reset();
       sess_opts_prefill_short_.reset();
-      return;
+      prefill_hidden_ = 0;
+      return false;
     }
     short_len_ = n;
+    return true;
+  }
+
+  // decoder.prefill-L<max_total_len>.onnx. Sets prefill_hidden_, which must
+  // match the shorter prefill's if that is used. Returns false if it is not
+  // usable.
+  bool LoadLongPrefill() {
+    const std::string path =
+        GpuFilePath(kGpuPrefillModelPrefix, max_total_len_);
+    sess_opts_prefill_ =
+        std::make_unique<Ort::SessionOptions>(GetSessionOptions(config_));
+    prefill_sess_ = std::make_unique<Ort::Session>(
+        env_, SHERPA_ONNX_TO_ORT_PATH(path), *sess_opts_prefill_);
+    int64_t hidden = 0;
+    if (!CheckGpuPrefillModel(prefill_sess_.get(), max_total_len_, &hidden) ||
+        (short_len_ > 0 && hidden != prefill_hidden_)) {
+      SHERPA_ONNX_LOGE("qwen3-asr: not using %s", path.c_str());
+      prefill_sess_.reset();
+      sess_opts_prefill_.reset();
+      return false;
+    }
+    prefill_hidden_ = hidden;
+    return true;
   }
 
   // decoder.batch-B<n>-L<max_total_len>.onnx
@@ -757,11 +782,15 @@ class OfflineQwen3ASRModel::Impl {
   }
 
   // The largest batch size, at most `batch`, whose KV caches fit in the video
-  // memory left after loading the decode and prefill weights: two caches of n
-  // rows (used in turn), one row for the prefill output and the shorter
-  // prefill's output. 1 if none fits.
+  // memory left after loading the decode and prefill weights (and keeping
+  // room for the prefill of max_total_len if it is not loaded yet): two
+  // caches of n rows (used in turn), one row for the prefill output and the
+  // shorter prefill's output. 1 if none fits.
   int32_t FitGpuBatch(int32_t batch) const {
-    const int64_t avail = DirectMLAvailableMemoryMB();
+    int64_t avail = DirectMLAvailableMemoryMB();
+    if (avail >= 0 && !prefill_sess_) {
+      avail = std::max<int64_t>(0, avail - long_prefill_mb_);
+    }
     const int64_t row_mb = KvRowBytes() >> 20;
     const int64_t short_mb =
         short_len_ > 0 ? row_mb * short_len_ / max_total_len_ : 0;
@@ -790,6 +819,7 @@ class OfflineQwen3ASRModel::Impl {
     prefill_short_sess_.reset();
     sess_opts_prefill_short_.reset();
     short_len_ = 0;
+    long_prefill_mb_ = 0;
     std::vector<uint8_t>().swap(zero_cache_);
     gpu_batch_ = 1;
     kv_row_sess_.reset();
@@ -1095,6 +1125,17 @@ class OfflineQwen3ASRModel::Impl {
         auto type = (j % 2 == 0) ? kv_in_type_ : kv_in_type_v_;
         short_row_.push_back(AllocTensorByElemType(gpu, shape, type));
       }
+    }
+    if (!is_short && !prefill_sess_) {
+      auto t = Clock::now();
+      if (!LoadLongPrefill()) {
+        SHERPA_ONNX_EXIT(-1);
+      }
+      SHERPA_ONNX_LOGE("qwen3-asr: loaded %s for a prompt of %d tokens "
+                       "(%.1f s)",
+                       GpuFilePath(kGpuPrefillModelPrefix, max_total_len_)
+                           .c_str(),
+                       static_cast<int32_t>(n), MsSince(&t) / 1000);
     }
     std::vector<Ort::Value> *out = is_short ? &short_row_ : full_out;
     Ort::Session *sess =
@@ -1898,6 +1939,9 @@ class OfflineQwen3ASRModel::Impl {
   // kv_write.onnx sized to copy them into a row, and zeros on the CPU (one
   // cache of gpu_batch_ rows) to clear a new cache with.
   int32_t short_len_ = 0;
+  // Video memory (MB) the shorter prefill's weights took, kept free for the
+  // prefill of max_total_len while it is not loaded.
+  int64_t long_prefill_mb_ = 0;
   std::unique_ptr<Ort::SessionOptions> sess_opts_prefill_short_;
   std::unique_ptr<Ort::Session> prefill_short_sess_;
   std::unique_ptr<Ort::SessionOptions> sess_opts_kv_short_;
